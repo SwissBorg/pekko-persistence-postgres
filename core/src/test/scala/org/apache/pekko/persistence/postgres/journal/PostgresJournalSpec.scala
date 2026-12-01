@@ -9,6 +9,8 @@ import com.typesafe.config.{Config, ConfigFactory}
 import org.apache.pekko.actor.{Actor, ActorRef}
 import org.apache.pekko.persistence.{AtomicWrite, CapabilityFlag, PersistentImpl, PersistentRepr}
 import org.apache.pekko.persistence.JournalProtocol.{
+  RecoverySuccess,
+  ReplayMessages,
   ReplayedMessage,
   WriteMessages,
   WriteMessagesFailed,
@@ -99,6 +101,41 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
       val probe = TestProbe()
       journal ! WriteMessages(Seq(msg), probe.ref, actorInstanceId)
       probe.expectMsgType[WriteMessagesFailed]
+    }
+
+    "store atomic writes of several events, whether or not they fit in one INSERT statement, in sequence order" in {
+      // given
+      val perId = "perId-batches"
+      val probe = TestProbe()
+      def writeAtomically(from: Int, to: Int): Unit = {
+        val events = (from to to).map { snr =>
+          PersistentRepr(payload = s"a-$snr", sequenceNr = snr, persistenceId = perId, writerUuid = writerUuid)
+        }
+        journal ! WriteMessages(List(AtomicWrite(events)), probe.ref, actorInstanceId)
+        probe.expectMsg(WriteMessagesSuccessful)
+        probe.receiveN(events.size)
+      }
+
+      // when: 5 events fit in one statement, 1001 events take the transactional write
+      writeAtomically(1, 5)
+      writeAtomically(6, 1006)
+
+      // then
+      journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, perId, probe.ref)
+      (1 to 1006).foreach { snr =>
+        probe.expectMsgType[ReplayedMessage].persistent.payload shouldBe s"a-$snr"
+      }
+      probe.expectMsg(RecoverySuccess(1006))
+
+      val journalOps = new ScalaPostgresReadJournalOperations(system)
+      journalOps.withCurrentEventsByPersistenceId()(perId) { tp =>
+        tp.request(Long.MaxValue)
+        val orderings = (1 to 1006).map(_ => tp.expectNext().offset).collect { case Sequence(value) => value }
+        tp.expectComplete()
+        // `ordering` grows with the sequence number, within a statement too
+        orderings shouldBe orderings.sorted
+        orderings.distinct.size shouldBe 1006
+      }
     }
   }
 
