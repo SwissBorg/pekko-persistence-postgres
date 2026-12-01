@@ -20,18 +20,18 @@ You can read more about DAOs and schema variants in [the official documentation]
 To use `pekko-persistence-postgres` in your SBT project, add the following to your `build.sbt`:
 
 ```scala
-libraryDependencies += "com.swissborg" %% "pekko-persistence-postgres" % "0.9.0"
+libraryDependencies += "com.swissborg" %% "pekko-persistence-postgres" % "0.10.0"
 ```
 
 For a maven project add:
 ```xml
 <dependency>
     <groupId>com.swissborg</groupId>
-    <artifactId>pekko-persistence-postgres_2.13</artifactId>
-    <version>0.9.0</version>
+    <artifactId>pekko-persistence-postgres_3</artifactId>
+    <version>0.10.0</version>
 </dependency>
 ```
-to your `pom.xml`.
+to your `pom.xml`. From 0.10.0 the plugin is published for Scala 3 only: Scala 2.13 applications stay on 0.9.0.
 
 ## Enabling Pekko Persistence Postgres in your project
 To use this plugin instead of the default one, add the following to application.conf:
@@ -45,6 +45,27 @@ and for persistence query:
 ```scala
 PersistenceQuery(system).readJournalFor[PostgresReadJournal](PostgresReadJournal.Identifier)
 ```
+
+Each plugin takes its database connection from its `db` block (a HikariCP pool; the keys are documented in
+[reference.conf](core/src/main/resources/reference.conf) and in [the configuration documentation](https://swissborg.github.io/pekko-persistence-postgres/configuration)):
+```hocon
+my-database {
+  url = "jdbc:postgresql://localhost:5432/app"
+  user = "app"
+  password = "secret"
+  maxConnections = 10
+}
+postgres-journal.db = ${my-database}
+postgres-snapshot-store.db = ${my-database}
+postgres-read-journal.db = ${my-database}
+```
+0.9.x read these settings from `slick.db`: as a configuration fallback, a key missing from `db` is still read
+from the legacy `slick.db` block, so those configurations keep working.
+
+The plugin runs every statement synchronously with plain JDBC on threads it owns, each keeping a connection of the
+pool: the journal's writer lanes, which insert the writes queued on them in one multi-row INSERT per round trip, and
+reader threads for everything else. See
+[Connections and threads](https://swissborg.github.io/pekko-persistence-postgres/deadlocks).
 
 ## Documentation
 * [Pekko Persistence Postgres documentation](https://swissborg.github.io/pekko-persistence-postgres/)
@@ -117,7 +138,10 @@ Keep in mind that the default maximum length for a table name in Postgres is 63 
 
 ## Migration
 
-Please see the documentation regarding migrations [here](https://swissborg.github.io/pekko-persistence-postgres/migration).
+Upgrading from 0.9.x (Slick) to 0.10 (plain JDBC): see [MIGRATION.md](MIGRATION.md) for every breaking change (Scala 3
+only, the database provider SPI, DAO constructors, configuration) and what a custom database provider needs.
+
+Please see the documentation regarding other migrations [here](https://swissborg.github.io/pekko-persistence-postgres/migration).
 
 ## Contributing
 We are also always looking for contributions and new ideas, so if you’d like to join the project, check out the [open issues](https://github.com/SwissBorg/pekko-persistence-postgres/issues), or post your own suggestions!

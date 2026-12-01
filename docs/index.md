@@ -16,18 +16,18 @@ The main goal is to keep index size and memory consumption on a moderate level w
 To use `pekko-persistence-postgres` in your SBT project, add the following to your `build.sbt`:
 
 ```scala
-libraryDependencies += "com.swissborg" %% "pekko-persistence-postgres" % "0.9.0"
+libraryDependencies += "com.swissborg" %% "pekko-persistence-postgres" % "0.10.0"
 ```
 
 For a maven project add:
 ```xml
 <dependency>
     <groupId>com.swissborg</groupId>
-    <artifactId>pekko-persistence-postgres_2.13</artifactId>
-    <version>0.9.0</version>
+    <artifactId>pekko-persistence-postgres_3</artifactId>
+    <version>0.10.0</version>
 </dependency>
 ```
-to your `pom.xml`.
+to your `pom.xml`. From 0.10.0 the plugin is published for Scala 3 only: Scala 2.13 applications stay on 0.9.0.
 
 > :warning: Since Pekko [does not allow mixed versions](https://nightlies.apache.org/pekko/docs/pekko/1.0.2/docs/common/binary-compatibility-rules.html#mixed-versioning-is-not-allowed) in a project, Pekko dependencies are marked a `Provided`. This means that your application `libraryDependencies` needs to directly include Pekko as a dependency. The minimal supported Pekko version is 1.0.0.  
 

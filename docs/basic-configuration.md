@@ -19,16 +19,31 @@ has_toc: true
 
 ## Enabling Pekko Persistence Postgres plugin
 
-The plugin relies on [Slick-pg](https://github.com/tminglei/slick-pg) to do create the SQL dialect for the database in use, therefore the following must be configured in `application.conf`
-
 Configure `pekko-persistence`:
 
 - instruct pekko persistence to use the `postgres-journal` plugin,
 - instruct pekko persistence to use the `postgres-snapshot-store` plugin,
 
-Configure `slick.db`:
- 
-- setup [connection pool](https://scala-slick.org/doc/3.6.1/database.html#postgresql)
+and give each plugin its database connection in its `db` block:
+
+```hocon
+pekko.persistence {
+  journal.plugin = "postgres-journal"
+  snapshot-store.plugin = "postgres-snapshot-store"
+}
+
+my-database {
+  url = "jdbc:postgresql://localhost:5432/app"
+  user = "app"
+  password = "secret"
+  maxConnections = 10
+  minConnections = 10
+}
+
+postgres-journal.db = ${my-database}
+postgres-snapshot-store.db = ${my-database}
+postgres-read-journal.db = ${my-database}
+```
 
 ## Database Schema
 
@@ -44,59 +59,137 @@ pekko-persistence-postgres provides the defaults as part of the [reference.conf]
 
 There are several possible ways to configure loading your database connections. Options will be explained below.
 
+## Database connection settings
+
+The `db` block of a plugin (`postgres-journal.db`, `postgres-snapshot-store.db`, `postgres-read-journal.db`) or of a
+shared database (`pekko-persistence-postgres.shared-databases.<name>.db`) configures a [HikariCP](https://github.com/brettwooldridge/HikariCP)
+pool, and the threads the plugin runs on it. Every key is optional; the defaults live in the code rather than in
+`reference.conf` (see [the legacy `slick.db` block](#legacy-slickdb-configuration) for why).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` (or `jdbcUrl`) | | JDBC URL of the database |
+| `user` (or `username`), `password` | | credentials |
+| `jndiName` | | JNDI name of a `javax.sql.DataSource`, used instead of a pool (see below) |
+| `maxConnections` (or `maximumPoolSize`) | 20 | maximum size of the pool; for a JNDI data source, the connections the plugin may take from it |
+| `minConnections` (or `minimumIdle`) | 20 | idle connections kept in the pool |
+| `connectionTimeout` | 180 s | how long a borrow waits for a connection |
+| `validationTimeout` | 5 s | how long a validity check may take |
+| `idleTimeout` | 10 min | |
+| `maxLifetime` | 30 min | keep it above twice `max-pinned-connection-lifetime` |
+| `leakDetectionThreshold` | 0 (disabled) | keep it 0, or above `max-pinned-connection-lifetime`: a pinned connection counts as in use |
+| `initializationFailTimeout` | -1 | |
+| `poolName` | HikariCP's | also names the plugin's threads |
+| `properties { }` | | driver (or data source) properties |
+| `driver`, `dataSourceClass`, `keepaliveTime`, `connectionTestQuery`, `connectionInitSql`, `catalog`, `schema`, `transactionIsolation`, `readOnly`, `registerMbeans`, `exceptionOverrideClassName`, `isolateInternalQueries`, `allowPoolSuspension` | | passed to HikariCP when set |
+| `writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal (at most the pool minus one) |
+| `reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads (started on demand) |
+| `queueSize` | 10000 | most reads waiting for a reader thread: a read is rejected at once beyond that |
+| `connection-keepalive-interval` | 10 s | an idle pinned connection is checked this often, off the critical path |
+| `max-pinned-connection-lifetime` | 5 min (at most half of `maxLifetime`) | a pinned connection is replaced after that long, right after its last use |
+| `writer-network-timeout` | 30 s | a writer lane gives up on a statement whose answer has not arrived after that long (0: never) |
+
+The keys from `writer-lanes` on are read from the `db` block whatever the
+[database provider](#customized-loading-of-the-db-connection). Within one block the HikariCP name of a key wins over
+its legacy name, and a plugin's `db` block wins over its legacy `slick.db` block whatever the names used in each.
+How the plugin uses the lanes, readers and pinned connections is described in [Connections and threads](deadlocks).
+
 ### One database connection pool per journal type
 
 There is the possibility to create a separate database connection pool per journal-type (one pool for the write-journal,
 one pool for the snapshot-journal, and one pool for the read-journal). This is the default and [the example
-configuration]({{ site.repo }}/src/test/resources/postgres-application.conf) shows how this is configured.
+configuration]({{ site.repo }}/core/src/test/resources/plain-application.conf) shows how this is configured.
 
 ### Sharing the database connection pool between the journals
 
-In order to create only one connection pool which is shared between all journals [this configuration]({{ site.repo }}/src/test/resources/postgres-shared-db-application.conf) can be used.
+In order to create only one connection pool which is shared between all journals [this configuration]({{ site.repo }}/core/src/test/resources/plain-shared-db-application.conf) can be used:
+
+```hocon
+pekko-persistence-postgres.shared-databases {
+  my-database {
+    db {
+      url = "jdbc:postgresql://localhost:5432/app"
+      user = "app"
+      password = "secret"
+      maxConnections = 20
+    }
+  }
+}
+
+postgres-journal.use-shared-db = "my-database"
+postgres-snapshot-store.use-shared-db = "my-database"
+postgres-read-journal.use-shared-db = "my-database"
+```
+
+The plugins then share one pool, and its writer lanes and reader threads. A shared database is created when a plugin
+first uses it, and closed when the actor system terminates.
+
+### Legacy `slick.db` configuration
+
+Versions up to 0.9.x ran on Slick and read their connection settings from `postgres-journal.slick.db` (and
+likewise for the other plugins). As a configuration fallback, a key missing from a plugin's `db` block is still read
+from its legacy `slick.db` block, so those configurations keep working unchanged; `slick.profile`, and the keys that
+only configured Slick (`numThreads`, `connectionPool`, `keepAliveConnection`, `autoCommit`), are ignored. `queueSize`
+now bounds the reads waiting for a reader thread. This is why `reference.conf`
+documents the `db` keys without setting them: a value there would win over a key of a legacy `slick.db` block.
+See [MIGRATION.md]({{ site.repo }}/MIGRATION.md) for the details.
 
 ### Customized loading of the db connection
 
-It is also possible to load a custom database connection. 
-In order to do so a custom implementation of [SlickDatabaseProvider]({{ site.repo }}/core/src/main/scala/org/apache/pekko/persistence/postgres/db/SlickExtension.scala#L46-L54)
-needs to be created. The method that need to be implemented supply the Slick `Database` to the journals.
+It is also possible to supply the plugins' databases yourself, for instance to build the pool another way. Implement
+[DatabaseProvider]({{ site.repo }}/core/src/main/scala/org/apache/pekko/persistence/postgres/db/DatabaseProvider.scala),
+whose one method gives the database of a plugin: a `javax.sql.DataSource` wrapped in a `PostgresDatabase`. The class is
+instantiated by reflection, through a constructor taking the `ActorSystem`, and must be thread safe.
 
-To enable your custom `SlickDatabaseProvider`, the fully qualified class name of the `SlickDatabaseProvider`
-needs to be configured in the application.conf. In addition, you might want to consider whether you want
-the database to be closed automatically:
+```scala
+class MyDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
+  override def database(config: Config): PostgresDatabase = {
+    val dataSource: HikariDataSource = makePool(config.getConfig("db"))
+    // allowShutdown = true: the plugin closes the database (its threads, then onClose) when it stops
+    PostgresDatabase(dataSource, config, allowShutdown = true, onClose = () => dataSource.close())
+  }
+}
+```
+
+A provider may return the same instance to several plugins, to share one pool; it then passes `allowShutdown = false`
+and closes the database itself, typically when the actor system terminates. It must not wrap one pool in several
+`PostgresDatabase` instances: the threads of each pin connections of the pool, which cannot hold them all (or set
+`writer-lanes` and `reader-threads` of each so that together they fit). Configure its fully qualified class name:
 
 ```hocon
 pekko-persistence-postgres {
-  database-provider-fqcn = "com.mypackage.CustomSlickDatabaseProvider"
-}
-postgres-journal {
-  use-shared-db = "enabled" // setting this to any non-empty string prevents the journal from closing the database on shutdown
-}
-postgres-snapshot-store {
-  use-shared-db = "enabled" // setting this to any non-empty string prevents the snapshot-journal from closing the database on shutdown
+  database-provider-fqcn = "com.mypackage.MyDatabaseProvider"
 }
 ```
 
 ### DataSource lookup by JNDI name
 
-The plugin uses `Slick` as the database access library. Slick [supports jndi](https://scala-slick.org/doc/3.6.1/database.html#using-a-jndi-name) for looking up [DataSource](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/javax/sql/DataSource.html)s.
-
-To enable the JNDI lookup, you must add the following to your application.conf:
+The plugin can use a [DataSource](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/javax/sql/DataSource.html)
+bound in JNDI instead of creating a pool. The container owns that data source: the plugin does not close it.
 
 ```hocon
 postgres-journal {
-  slick {
+  db {
     jndiName = "java:jboss/datasources/PostgresDS"
+    # the number of connections the plugin may take from the container's pool
+    maxConnections = 10
   }
 }
 ```
 
-When using the `use-shared-db = slick` setting, the follow configuration can serve as an example:
+The plugins that name the same JNDI data source share one database (its threads, closed when the actor system
+terminates), whose settings are those of the first plugin started. Unless the data source is a HikariCP pool, the
+plugin cannot read its size: set `maxConnections` to the number of connections the plugin may take from it, for its
+threads to keep (pin) their connections. Without it, they borrow a connection for each operation and give it back, as
+0.9.x did, which costs the pool's validity check on borrow.
+
+For a shared database:
 
 ```hocon
 pekko-persistence-postgres {
   shared-databases {
-    slick {
-      jndiName = "java:/jboss/datasources/bla"
+    my-database {
+      db.jndiName = "java:/jboss/datasources/bla"
     }
   }
 }

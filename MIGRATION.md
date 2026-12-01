@@ -1,0 +1,300 @@
+# Migrating from 0.9.x to 0.10
+
+Version 0.10 replaces Slick and slick-pg with plain JDBC, and changes how the plugin uses its connections, to cut the
+latency of every persistence call. What it stores does not change:
+
+- The journal, journal metadata, tags and snapshot rows keep their format (`metadata` jsonb with the same keys, `tags`
+  as `int[]` of tag ids, `message` and `snapshot` as the serialized bytes). Existing journals replay unchanged, other
+  services reading these tables are not affected, and no schema migration is needed.
+- The plugin classes and their configuration sections keep their names: `PostgresAsyncWriteJournal`,
+  `PostgresSnapshotStore`, `PostgresReadJournal` (scaladsl and javadsl), `postgres-journal`, `postgres-snapshot-store`,
+  `postgres-read-journal`, `tables.*`, `dao`, `use-shared-db`, `pekko-persistence-postgres.shared-databases`,
+  `pekko-persistence-postgres.database-provider-fqcn`, `logicalDeletion`, the tag cache and
+  `journal-sequence-retrieval` settings.
+
+## Checklist
+
+1. Build with Scala 3 (Scala 2.13 is no longer published).
+2. Nothing else is required if you use the default database provider and DAOs: a configuration written for 0.9.x keeps
+   working through the `slick.db` fallback. Move the connection settings from `slick.db` to `db` when convenient.
+3. If you set `pekko-persistence-postgres.database-provider-fqcn` to your own provider, port it to the new
+   `DatabaseProvider` interface first: see
+   [The database provider SPI](#the-database-provider-spi).
+4. If you wrote your own DAO, update its constructor: see [Custom DAOs](#custom-daos).
+5. Check the pool size of each database against the threads the plugin now pins: see
+   [Connections and threads](#connections-and-threads).
+
+## Breaking changes
+
+### Scala 2.13 is dropped
+
+The plugin is built and published for Scala 3 only (`pekko-persistence-postgres_3`). Applications on Scala 2.13 stay on
+0.9.x.
+
+### Dependencies
+
+Removed: `slick`, `slick-hikaricp`, `slick-pg`, `slick-pg_circe-json`. An application that used Slick through the
+plugin's dependencies must now depend on it directly.
+
+Added: the PostgreSQL JDBC driver `postgresql` 42.7.14, `HikariCP` 7.1.0, `circe-core` and `circe-parser` 0.14.17 (the
+driver and circe were previously pulled in through slick-pg). The plugin runs its SQL with plain JDBC and needs no
+other library to do it.
+
+### Configuration
+
+The connection settings of a plugin move from `<plugin>.slick.db` to `<plugin>.db`. Those of a shared database stay
+where they were, in `pekko-persistence-postgres.shared-databases.<name>.db` (its `profile` key is ignored):
+
+```hocon
+# 0.9.x
+postgres-journal.slick {
+  profile = "org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile$"
+  db {
+    url = "jdbc:postgresql://localhost:5432/app"
+    user = "app"
+    password = "secret"
+    numThreads = 10
+    maxConnections = 10
+    minConnections = 10
+  }
+}
+
+# 0.10
+postgres-journal.db {
+  url = "jdbc:postgresql://localhost:5432/app"
+  user = "app"
+  password = "secret"
+  maxConnections = 10
+  minConnections = 10
+}
+```
+
+Configuration fallback: a key missing from `db` is read from the legacy `slick.db` block, and `jndiName`/`jndiDbName`
+also from the legacy `slick` block, so 0.9.x configurations keep working. Within the fallback:
+
+- `slick.profile` is ignored, and so are `numThreads`, `connectionPool`, `keepAliveConnection` and `autoCommit`, which
+  configured Slick's executor and pool. The pool is always HikariCP, or the `DataSource` named by `jndiName`
+  (`connectionPool = disabled` is no longer supported). As in 0.9.x, whose reference configuration set
+  `maxConnections` and `minConnections` to 20 in each plugin's `slick.db`, the pool of a plugin has 20 connections
+  unless `maxConnections` (or `maximumPoolSize`) says otherwise, whatever `numThreads`. In a shared database other
+  than the one named `slick`, `numThreads` is still the pool size (and minimum idle) when those are not set, as Slick
+  made it.
+- `queueSize` (10000 by default) now bounds the reads waiting for a reader thread: a read is rejected at once beyond
+  it, as an action was by Slick's queue.
+- `isolation = READ_COMMITTED` is still accepted (passed to HikariCP as `TRANSACTION_READ_COMMITTED`), as well as the
+  HikariCP names `jdbcUrl`, `username`, `maximumPoolSize`, `minimumIdle` and `transactionIsolation`. Within one block
+  the HikariCP name wins, as with Slick; the `db` block wins over the legacy `slick.db` block whatever the names used.
+- The other HikariCP settings Slick passed on still are: `exceptionOverrideClassName` (the AWS JDBC wrapper's
+  failover setting), `isolateInternalQueries`, `allowPoolSuspension`, `keepAliveTime`, and the rest listed in
+  `reference.conf`.
+- `jndiDbName` must now name a `javax.sql.DataSource` (Slick looked up a Slick `Database` there).
+- JNDI: the plugins that name the same data source now share one database (its threads, closed when the actor system
+  terminates). Unless that data source is a HikariCP pool, set `maxConnections` to the number of connections the
+  plugin may take from it: the plugin's threads then pin them; without it, they borrow a connection for each
+  operation, as in 0.9.x.
+- A configuration that names the 0.9.x default provider,
+  `database-provider-fqcn = "org.apache.pekko.persistence.postgres.db.DefaultSlickDatabaseProvider"`, gets the new
+  `DefaultDatabaseProvider`.
+
+`reference.conf` no longer contains the `slick` blocks of the three plugins, nor the `shared-databases.slick` example:
+the defaults now live in the code, with the same values as the 0.9.x reference configuration (`maxConnections` and
+`minConnections` 20, `connectionTimeout` 180 s, `validationTimeout` 5 s, `idleTimeout` 10 min, `maxLifetime` 30 min,
+`leakDetectionThreshold` 0). Keeping them out of `reference.conf` is what lets a `slick.db` block of a 0.9.x
+configuration still apply. A configuration that referred to those reference entries by substitution (for example
+`slick = ${postgres-journal.slick}`) must define them itself.
+
+Shared databases: every block under `pekko-persistence-postgres.shared-databases` is now a database (created when a
+plugin first uses it); 0.9.x only created those with a `profile` key. A shared database without a URL, configured with
+`dataSourceClass` and `properties`, now works.
+
+`postgres-journal.parallelism` is unused: writes run on the writer lanes, whose number is `db.writer-lanes`.
+`postgres-journal.bufferSize` now bounds the writes queued on one writer lane.
+
+New keys, all optional (see `reference.conf` and the configuration documentation):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections), at most the pool minus 1 | writer lanes of the journal |
+| `db.reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads, started on demand |
+| `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
+| `db.max-pinned-connection-lifetime` | 5 min, at most half of `maxLifetime` | a pinned connection is replaced after that long |
+| `db.writer-network-timeout` | 30 s | a writer lane gives up on a statement whose answer has not arrived after that long |
+| `postgres-journal.replay-prefetch` | on | the first replay batch is read with the highest sequence number |
+
+### Connections and threads
+
+Slick ran every statement on its own executor (`numThreads` threads), borrowing a connection from the pool for each
+action. The plugin now owns its threads, each pinning one connection of the pool while the connection is healthy:
+
+- **Writer lanes** (`db.writer-lanes`): each persistence id writes on one lane, chosen by the hash of the persistence
+  id, so the writes of a persistent actor are inserted in order (0.9.x could run up to `parallelism` batches of the
+  same persistence id at once). A lane inserts every write queued on it in one multi-row INSERT in auto-commit mode: one
+  round trip, no transaction. A failed INSERT fails every write of its batch (it is never retried, its outcome being
+  unknown), and the lane replaces its connection.
+- **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
+  read journal's queries. Started on demand, so a database only pins as many connections as it had concurrent reads.
+- A pinned connection skips the pool's validity check on borrow (one round trip once a connection sat idle more than
+  500 ms). An idle thread checks its connection every `connection-keepalive-interval`, off the critical path, and a
+  connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool right after its last use, so
+  that rotated credentials (IAM tokens) and failovers are picked up.
+
+What to check:
+
+- Lanes plus readers can pin the whole pool, never more: by default the lanes take a quarter of it (2 to 4) and the
+  readers the rest, up to 8; configured `writer-lanes` and `reader-threads` are lowered to fit. Nothing else borrows
+  from the plugin's pool. Size `maxConnections` for your load as before; with a pool of 10 or 20, the defaults are 2 or
+  4 lanes and up to 8 readers.
+- A pool of one connection cannot hold a lane and a reader: the plugin's threads then borrow a connection for each
+  operation (with a warning), which works but costs the pool's validity check on borrow. Use 2 connections or more.
+- A pool shared with the application: the plugin's threads keep the connections they pinned, even while idle.
+- A writer lane gives up on a statement after `db.writer-network-timeout` (30 s) without an answer, and replaces its
+  connection: keep it above the journal's `circuit-breaker.call-timeout`.
+- Many persistent actors writing at once with `persistAsync` on a small pool: the default of 2 lanes runs fewer INSERTs
+  in parallel than the `parallelism` of 0.9.x. In the journal perf specs (100 actors, a pool of 5, local database) 2
+  lanes took 20 to 35% longer than 0.9.x on that burst, while 3 or 4 lanes matched or beat it; raise `writer-lanes` if
+  your service has such bursts (each lane takes a connection from the readers).
+- HikariCP counts a pinned connection as in use: keep `leakDetectionThreshold` at 0, or above
+  `max-pinned-connection-lifetime`, or HikariCP reports every pinned connection as a leak.
+- Keep `maxLifetime` above twice `max-pinned-connection-lifetime` (the pinned lifetime is capped at half of it
+  otherwise).
+- Snapshots are deserialized on the reader thread that loaded them: a serializer relying on the thread context class
+  loader sees that of the thread that started the reader.
+
+### Behaviour changes
+
+- Partitioned layout (`PartitionedJournalDao`): a write is one round trip (`nextval` inside the INSERT, with
+  `RETURNING`), where 0.9.x took three. Partitions, each with its unique index, are created ahead of need after a write
+  instead of on demand. An INSERT failing with SQLSTATE 23514 (no partition for the row) creates the partitions from
+  `pg_sequence_last_value` (PostgreSQL 10 or later, needs USAGE on the sequence) and is retried once; that case, which
+  only happens when other journals pushed the sequence past the partitions created ahead, leaves a gap in `ordering`.
+- Nested partitions layout: missing partitions are created on the writer lane's own connection, all in one round trip.
+- Tags: a tag used for the first time is resolved with one `INSERT ... ON CONFLICT` statement (PostgreSQL 9.5 or
+  later).
+- Read journal: a live `eventsByTag` query that caught up with the highest ordering known to the journal sequence actor
+  now waits for that actor instead of polling every `refresh-interval`, and queries again as soon as the actor finds
+  newer events. While such queries wait, the actor looks for new orderings every `refresh-interval` (one query for all
+  of them) on top of its own queries every `query-delay`. `currentEventsByTag` reads the highest ordering when its
+  `Source` is materialized rather than when it is created.
+- Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
+  layout each take one statement where 0.9.x ran two lookups.
+
+## The database provider SPI
+
+The provider is now `DataSource`-based. Removed: `SlickDatabaseProvider`, `DefaultSlickDatabaseProvider`,
+`SlickExtension`, `SlickDatabase`, `EagerSlickDatabase`, `LazySlickDatabase`, `ExtendedPostgresProfile`,
+`config.SlickConfiguration`, and the DBIO helpers of `DbErrors`. Added, in `org.apache.pekko.persistence.postgres.db`:
+
+```scala
+trait DatabaseProvider {
+  /** The database of the plugin configured by `config` (`postgres-journal`, ... or a custom plugin id). */
+  def database(config: Config): PostgresDatabase
+}
+
+object PostgresDatabase {
+  def apply(dataSource: DataSource, config: Config, allowShutdown: Boolean, onClose: () => Unit): PostgresDatabase
+  def fromSettings(settings: DatabaseSettings, allowShutdown: Boolean): PostgresDatabase
+}
+
+DatabaseExtension(system).database(pluginConfig): PostgresDatabase
+```
+
+A provider is still created by reflection from `pekko-persistence-postgres.database-provider-fqcn`, with a constructor
+taking the `ActorSystem`, and must be thread safe. It builds a `DataSource` (typically a HikariCP pool) and wraps it:
+
+- `config` is the plugin's configuration: `PostgresDatabase` reads the settings of the plugin's threads from its `db`
+  block (`writer-lanes`, `reader-threads`, `connection-keepalive-interval`, `max-pinned-connection-lifetime`), whatever
+  else the provider reads there.
+- `allowShutdown = true`: the plugin closes the database when it stops, which stops its threads and then calls
+  `onClose` (close the pool there). For a pool shared by several plugins, return the same instance with
+  `allowShutdown = false` and close it when the actor system terminates.
+
+```scala
+class MyDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
+  override def database(config: Config): PostgresDatabase = {
+    val dataSource: HikariDataSource = makePool(config.getConfig("db"))
+    PostgresDatabase(dataSource, config, allowShutdown = true, () => dataSource.close())
+  }
+}
+```
+
+### Porting a provider written for 0.9.x
+
+A provider that implements the removed `SlickDatabaseProvider` fails when its first plugin starts, with an error saying
+the provider must implement `DatabaseProvider`. To port one:
+
+- Implement `org.apache.pekko.persistence.postgres.db.DatabaseProvider`, with an `(ActorSystem)` constructor.
+- Build the pool as before, from the plugin's connection block. Reading it from `db` with a fallback to `slick.db` lets
+  configurations move to `db` at their own pace; a key the provider reads next to `slick.db` (a pool name, say) can be
+  read from both places the same way.
+- Do not read a `slick` key unconditionally (`slick.db.queueSize`, say): the plugin's `reference.conf` no longer has a
+  `slick` block, so such a read fails at startup.
+- Return `PostgresDatabase(dataSource, config, allowShutdown = true, () => dataSource.close())`, without a Slick
+  `Database` or `AsyncExecutor`: the pool's maximum size alone sizes the plugin's threads, and a Slick `numThreads`
+  setting is irrelevant to the plugin (`queueSize`, when the plugin's block sets it, bounds the reads waiting for a
+  reader thread).
+- With `db.pin-connections = on`, check the pool's `leakDetectionThreshold` (0 or above the pinned lifetime, 5 minutes
+  by default) and `maxLifetime` (above twice the pinned lifetime).
+- Behind a JDBC wrapper (the AWS Advanced JDBC Wrapper, say), the plugin unwraps the wrapper's JDBC objects on hot paths
+  (`org.postgresql.jdbc.PgResultSet` to read rows, `org.postgresql.PGStatement` to set INSERT parameters), with a
+  fallback to the proxies when unwrapping fails. This relies on the wrapper neither caching nor rebinding statement
+  parameters, which holds as the journal never retries a write.
+
+```scala
+class PortedDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
+  override def database(config: Config): PostgresDatabase = {
+    // The connection block from db once a configuration moved there, from slick.db until then
+    val dbConfig = if (config.hasPath("db")) config.getConfig("db") else config.getConfig("slick.db")
+    val dataSource: HikariDataSource = makePool(dbConfig)
+    PostgresDatabase(dataSource, config, allowShutdown = true, () => dataSource.close())
+  }
+}
+```
+
+## Custom DAOs
+
+DAOs are still created by reflection, but receive the plugin's `PostgresDatabase` instead of a Slick `Database`:
+
+| DAO | 0.9.x constructor | 0.10 constructor |
+|---|---|---|
+| journal (`postgres-journal.dao`) | `(Database, JournalConfig, Serialization, ExecutionContext, Materializer)` | `(PostgresDatabase, JournalConfig, Serialization, ExecutionContext, Materializer)` |
+| snapshot (`postgres-snapshot-store.dao`) | `(Database, SnapshotConfig, Serialization, ExecutionContext, Materializer)` | `(PostgresDatabase, SnapshotConfig, Serialization, ExecutionContext, Materializer)` |
+| read journal (`postgres-read-journal.dao`) | `(Database, ReadJournalConfig, Serialization, TagIdResolver, ExecutionContext, Materializer)` | `(PostgresDatabase, ReadJournalConfig, Serialization, TagIdResolver, ExecutionContext, Materializer)` |
+
+`database.readers.run { connection => ... }` runs JDBC work on a reader thread and returns a `Future` completed on that
+thread; `db.Jdbc` runs a statement synchronously on a connection (its SQL text, a function setting its parameters, one
+reading each row), and `db.RowCodecs` sets and reads the plugin's row types. The journal's writes go through
+`database.writerLanes` (`LaneJob`, `BatchWriter`): see `FlatJournalDao` and `JournalWriteJob`.
+
+API changes for code extending the plugin's DAOs:
+
+- Journal: removed `PostgresAsyncWriteJournal.db`/`slickDb` (now `database`), `BaseByteArrayJournalDao.db`/`queries`/
+  `metadataQueries` (it now needs `database: PostgresDatabase`), `FlatJournalDao.db`/`queries`,
+  `PartitionedJournalDao.attachOrderingValues`/`attachJournalPartition`,
+  `NestedPartitionsJournalDao.attachJournalPartition`, and the classes `JournalQueries`, `JournalMetadataQueries`,
+  `JournalTables` (`BaseJournalTable`, `JournalTable`, `FlatJournalTable`, `PartitionedJournalTable`,
+  `NestedPartitionsJournalTable`, `JournalMetadataTable`) and `SlickQueuedWrites`.
+- `BaseByteArrayJournalDao.writeJournalRows` changed from a concrete, queue-backed
+  `writeJournalRows(xs: Seq[JournalRow]): Future[Unit]` to an abstract
+  `writeJournalRows(rows: Seq[JournalRow], result: Seq[Try[Unit]]): Future[Seq[Try[Unit]]]`, completing with `result`
+  once the rows are written: a DAO extending `BaseByteArrayJournalDao` directly must implement it (extending
+  `FlatJournalDao`, which writes on the lanes, is the simpler port), and one that overrode the old signature must move
+  to the new one.
+- `FlatJournalDao.tagDao` is now typed `TagDao` (it was `SimpleTagDao`).
+- Added: `JournalDaoWithReplay` (`replayMessages`, `highestSequenceNrBeforeReplay`),
+  `BaseByteArrayJournalDao.statements` (`JournalStatements`) and the protected `minOrderingFromMetadata` and
+  `deserializeReplayed`, `ByteArrayJournalSerializer.deserializeReplayed`, `Metadata.fromText`. The classes the
+  plugin's own DAOs write with (`JournalRowsInsert`, `JournalWriteJob`, `JournalRowsWriter`) are internal to the
+  `journal.dao` package: a custom DAO writes through the public `database.writerLanes` with its own `LaneJob` and
+  `BatchWriter`, or extends `FlatJournalDao`.
+- Snapshot: `PostgresSnapshotStore.slickDb`/`db` replaced by `database`. `SnapshotTables` is removed; `SnapshotRow` is
+  now `snapshot.dao.SnapshotRow`, and `SnapshotQueries` holds the SQL texts of its statements.
+- Read journal: `PostgresReadJournal.database` is new. `ReadJournalQueries` and `ReadJournalMetadataQueries` take the
+  table configurations instead of Slick tables and hold SQL texts. `ReadJournalDao` gains `eventsByTagBatch` and
+  `journalSequenceBatch`, with default implementations. `BaseByteArrayReadJournalDao` no longer extends
+  `BaseJournalDaoWithReadMessages`: it has its own `messagesWithBatch` and declares `ec` and `mat` itself.
+- Tags: `SimpleTagDao(database: PostgresDatabase, tagsTableCfg: TagsTableConfiguration)`, without an implicit
+  `ExecutionContext`. `TagDao` gains `findOrInsert`, with a default (`find`, then `insert`). `TagTables` (with
+  `EventTagTable`) is removed; `EventTagQueries` lost `add`, `selectAll`, `selectByName` and `selectById` and holds
+  SQL texts instead (`selectIdByName`, `insert`, `findOrInsert`).
+- Database layer: removed `SlickDriver`, `SlickExtensionImpl` (and `SlickExtension`), with the classes listed in
+  [The database provider SPI](#the-database-provider-spi).
