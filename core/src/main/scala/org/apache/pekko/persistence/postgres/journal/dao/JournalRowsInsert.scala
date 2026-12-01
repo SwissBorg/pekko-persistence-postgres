@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres
 package journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
-import org.apache.pekko.persistence.postgres.db.RowCodecs
+import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs}
 
 import java.sql.Connection
 import scala.util.control.NonFatal
@@ -37,7 +37,7 @@ private[dao] final class JournalRowsInsert(
   val returnsOrdering: Boolean = orderingSequence.isDefined
 
   private val rowPlaceholders: String = orderingSequence match {
-    case Some(sequence) => s"(nextval('${sequence.replace("'", "''")}'),$Placeholders)"
+    case Some(sequence) => s"(nextval(${Jdbc.stringLiteral(sequence)}),$Placeholders)"
     case None           => s"($Placeholders)"
   }
 

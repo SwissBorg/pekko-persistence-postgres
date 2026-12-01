@@ -4,7 +4,7 @@ package journal.dao
 import io.circe.Json
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
-import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, Jdbc, PostgresDatabase, TestDataSources}
 import org.apache.pekko.persistence.postgres.util.Schema
 import org.apache.pekko.persistence.postgres.util.Schema.{Partitioned, Plain}
 
@@ -102,6 +102,41 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
       "select count(*) from pg_inherits i join pg_class c on c.oid = i.inhrelid where c.relkind = 'r' and c.relname like 'j\\_ok\\_%'"
     ) shouldBe List(2L)
     TestDataSources.executeSql("drop table j_broken")
+  }
+
+  it should "create the partitions of persistence ids an attacker chose, without running anything else" in {
+    // Each one sanitizes to its own partition name. The partition bound is written into the DDL (it cannot be a
+    // parameter): these try to break out of that literal, with standard_conforming_strings on and off
+    val hostile = List(
+      "it's",
+      "back\\slash",
+      "x\\'); drop table journal; --",
+      "y'); drop table journal; --",
+      "z\\\\'' or 1=1; select pg_sleep(10); --"
+    )
+    List("on", "off").foreach { setting =>
+      val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+      val jobs = hostile.map(pid => job(s"$pid-$setting", Seq(1L, 2L))).toVector
+      TestDataSources.withConnection { connection =>
+        Jdbc.execute(connection, s"set standard_conforming_strings = $setting")(Jdbc.NoParameters)
+        partitions.attach(connection, jobs) shouldBe jobs
+        new JournalRowsInsert(journalConfig.journalTableConfiguration).insert(connection, jobs)
+        hostile.foreach { pid =>
+          Jdbc.option(connection, "select count(*) from journal where persistence_id = ?")(
+            _.setString(1, s"$pid-$setting")
+          )(_.getLong(1)) shouldBe Some(2L)
+        }
+      }
+    }
+    TestDataSources.queryLongs("select count(*) from pg_class where relname = 'journal'") shouldBe List(1L)
+  }
+
+  it should "fail the job of a persistence id holding a NUL character, and only that one" in {
+    val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+    val ok = job("fine-neighbour", Seq(1L))
+    val nul = job("nul\u0000pid", Seq(1L))
+    TestDataSources.withConnection(connection => partitions.attach(connection, Vector(ok, nul)) shouldBe Vector(ok))
+    nul.future.failed.futureValue shouldBe a[java.sql.SQLException]
   }
 
   it should "not touch the database for partitions it knows exist" in {

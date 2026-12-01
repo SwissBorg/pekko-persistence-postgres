@@ -122,4 +122,39 @@ class JdbcSpec extends SimpleSpec {
     c.getAutoCommit shouldBe true
     readStrings(c, "select persistence_id from jdbc_test") shouldBe Vector("pid")
   }
+
+  // Strings an attacker could try to break out of a string literal with
+  private val hostile = List(
+    "plain",
+    "it's",
+    "two '' quotes",
+    "back\\slash",
+    "\\'); drop table jdbc_test; --",
+    "\\\\'' or 1=1 --",
+    "x'); select pg_sleep(10); --",
+    "semi;colon\nnew line \u00e9t\u00e9 \u2603",
+    "$$dollar$$ quotes"
+  )
+
+  "Jdbc.stringLiteral" should "escape quotes and backslashes into an escape string literal" in {
+    Jdbc.stringLiteral("abc") shouldBe "E'abc'"
+    Jdbc.stringLiteral("it's") shouldBe "E'it''s'"
+    Jdbc.stringLiteral("a\\b") shouldBe "E'a\\\\b'"
+  }
+
+  it should "give back the exact string, with standard_conforming_strings on or off" in withConnection { c =>
+    List("on", "off").foreach { setting =>
+      Jdbc.execute(c, s"set standard_conforming_strings = $setting")(Jdbc.NoParameters)
+      hostile.foreach { value =>
+        Jdbc.option(c, s"select ${Jdbc.stringLiteral(value)}")(Jdbc.NoParameters)(_.getString(1)) shouldBe Some(value)
+      }
+    }
+    Jdbc.execute(c, "reset standard_conforming_strings")(Jdbc.NoParameters)
+    // the table the payloads aim at is still there
+    Jdbc.option(c, "select count(*) from jdbc_test")(Jdbc.NoParameters)(_.getLong(1)) shouldBe Some(0L)
+  }
+
+  it should "refuse a NUL character, which no SQL string can hold" in {
+    a[java.sql.SQLException] should be thrownBy Jdbc.stringLiteral("nul\u0000byte")
+  }
 }

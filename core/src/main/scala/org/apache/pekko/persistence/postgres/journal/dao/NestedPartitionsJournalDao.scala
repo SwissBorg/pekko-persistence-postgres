@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres.journal.dao
 
 import org.apache.pekko.persistence.postgres.JournalRow
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase}
+import org.apache.pekko.persistence.postgres.db.{DbErrors, Jdbc, PostgresDatabase}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
 import org.slf4j.Logger
@@ -108,9 +108,10 @@ private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: 
     // tableName can contain only digits, letters and _ (underscore), all other characters will be replaced with _
     val sanitizedPersistenceId = persistenceId.replaceAll("\\W", "_")
     val tableName = s"${partitionPrefix}_$sanitizedPersistenceId"
-    val persistenceIdLiteral = persistenceId.replace("'", "''")
+    // The partition bound cannot be a parameter of the DDL: an escaped literal
+    val persistenceIdLiteral = Jdbc.stringLiteral(persistenceId)
     val persistenceIdPartition =
-      s"""CREATE TABLE IF NOT EXISTS ${schema + tableName} PARTITION OF ${schema + journalTableCfg.tableName} FOR VALUES IN ('$persistenceIdLiteral') PARTITION BY RANGE (${journalTableCfg.columnNames.sequenceNumber})"""
+      s"""CREATE TABLE IF NOT EXISTS ${schema + tableName} PARTITION OF ${schema + journalTableCfg.tableName} FOR VALUES IN ($persistenceIdLiteral) PARTITION BY RANGE (${journalTableCfg.columnNames.sequenceNumber})"""
     val sequenceNumberPartitions = partitionNumbers.map { partitionNumber =>
       val name = s"${tableName}_$partitionNumber"
       val minRange = partitionNumber * partitionSize

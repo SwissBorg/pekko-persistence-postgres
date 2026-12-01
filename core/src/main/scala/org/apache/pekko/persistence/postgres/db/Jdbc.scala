@@ -61,4 +61,14 @@ object Jdbc {
       finally rs.close()
     } finally ps.close()
   }
+
+  /** `value` as an SQL string literal, for the few statements that cannot take it as a parameter (DDL such as the
+    * bounds of a partition): an escape string, `E'...'`, with its quotes and backslashes escaped by the PostgreSQL
+    * driver. Postgres reads backslashes as escapes in an escape string whatever `standard_conforming_strings` says, so
+    * the literal cannot be broken out of, unlike a plain `'...'` literal with only its quotes doubled, which a
+    * backslash breaks out of when `standard_conforming_strings` is off. Fails with an `SQLException` when `value`
+    * contains a NUL character, which no SQL string can hold.
+    */
+  def stringLiteral(value: String): String =
+    org.postgresql.core.Utils.escapeLiteral(new java.lang.StringBuilder("E'"), value, false).append('\'').toString
 }

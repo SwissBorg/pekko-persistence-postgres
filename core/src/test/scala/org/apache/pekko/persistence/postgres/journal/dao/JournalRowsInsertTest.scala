@@ -37,9 +37,9 @@ class JournalRowsInsertTest extends AnyFlatSpec with Matchers {
     insert.returnsOrdering shouldBe true
     insert.statement(1) shouldBe
       """insert into "journal" ("ordering","deleted","persistence_id","sequence_number","message","tags","metadata") """ +
-      """values (nextval('public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
+      """values (nextval(E'public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
     insert.statement(2) shouldBe
       """insert into "journal" ("ordering","deleted","persistence_id","sequence_number","message","tags","metadata") """ +
-      """values (nextval('public.journal_ordering_seq'),?,?,?,?,?,?),(nextval('public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
+      """values (nextval(E'public.journal_ordering_seq'),?,?,?,?,?,?),(nextval(E'public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
   }
 }
