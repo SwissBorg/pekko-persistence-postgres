@@ -234,8 +234,8 @@ class DatabaseProviderSpec extends SimpleSpec with ClasspathResources {
         shared.readers.run(_.isValid(1)).futureValue shouldBe true
       }
       shared.isClosed shouldBe true
-      // told how many connections it may take, it pins them
-      withSystemConfig(jndiConfig("maxConnections = 4")) { system =>
+      // told how many connections it may take, it pins them when asked to
+      withSystemConfig(jndiConfig("maxConnections = 4\n pin-connections = on")) { system =>
         val database = DatabaseExtension(system).database(system.settings.config.getConfig("postgres-journal"))
         (database.poolSize, database.pinsConnections) shouldBe ((Some(4), true))
       }

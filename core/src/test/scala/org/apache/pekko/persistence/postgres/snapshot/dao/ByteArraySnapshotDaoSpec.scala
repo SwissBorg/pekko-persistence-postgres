@@ -18,12 +18,12 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
 
   private lazy val system: ActorSystem = ActorSystem("snapshot-dao-spec")
   private lazy val dataSource = new RecordingDataSource(simple())
-  // One reader: every operation runs on the same pinned connection (the plugin pins connections of a data source
-  // whose size it knows)
+  // One reader pinning its connection: every operation runs on the same connection (the plugin pins connections of a
+  // data source whose size it knows, when asked to)
   private lazy val database =
     PostgresDatabase(
       dataSource,
-      ConfigFactory.parseString("db { reader-threads = 1, maxConnections = 2 }"),
+      ConfigFactory.parseString("db { reader-threads = 1, maxConnections = 2, pin-connections = on }"),
       allowShutdown = true,
       () => ()
     )

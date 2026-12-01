@@ -103,6 +103,11 @@ final class DatabaseSettings private (
   /** Writer lanes of the journal. None: chosen from the pool size, see [[PostgresDatabase.writerLaneCount]]. */
   val writerLanes: Option[Int] = int("writer-lanes").filter(_ > 0)
 
+  /** Whether the writer lanes and reader threads pin their connections (`pin-connections`), when the pool leaves room
+    * for them (see [[PostgresDatabase.pinsConnections]]). Off: each operation borrows a connection and gives it back.
+    */
+  val pinConnections: Boolean = boolean("pin-connections").getOrElse(DefaultPinConnections)
+
   /** Most reader threads. None: chosen from the pool size, see [[PostgresDatabase.readerThreadCount]]. */
   val readerThreads: Option[Int] = int("reader-threads").filter(_ > 0)
 
@@ -144,7 +149,7 @@ final class DatabaseSettings private (
 
   override def toString: String =
     s"DatabaseSettings(url=$url, user=$user, jndiName=$jndiName, poolName=$poolName, maxConnections=$maxConnections, " +
-      s"writerLanes=$writerLanes, readerThreads=$readerThreads, keepalive=$connectionKeepaliveInterval, " +
+      s"pinConnections=$pinConnections, writerLanes=$writerLanes, readerThreads=$readerThreads, keepalive=$connectionKeepaliveInterval, " +
       s"maxPinnedLifetime=$maxPinnedConnectionLifetime, writerNetworkTimeout=$writerNetworkTimeout)"
 }
 
@@ -155,6 +160,7 @@ object DatabaseSettings {
   // As in the reference configuration of 0.9.x
   val DefaultConnectionTimeoutMillis: Long = 180000L
   val DefaultQueueSize: Int = 10000
+  val DefaultPinConnections: Boolean = false
   val DefaultKeepaliveInterval: FiniteDuration = 10.seconds
   val DefaultMaxPinnedLifetime: FiniteDuration = 5.minutes
   val DefaultWriterNetworkTimeout: FiniteDuration = 30.seconds

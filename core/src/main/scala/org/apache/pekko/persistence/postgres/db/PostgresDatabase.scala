@@ -49,13 +49,19 @@ final class PostgresDatabase private (
   /** The size of the connection pool: [[poolSize]], or `maxConnections` (20 by default) when it is unknown. */
   val maxPoolSize: Int = poolSize.getOrElse(settings.maxConnections)
 
-  /** Whether the writer lanes and the readers pin their connections: when the pool size is known and leaves room for a
-    * lane and a reader (2 connections or more). Otherwise each of them borrows a connection for each operation and
-    * gives it back right after, as 0.9.x did, so that none can wait for connections the others keep: a pool
-    * of one connection, or a data source of unknown size (set `maxConnections` to the connections the plugin may take
-    * from it to let its threads pin them, which saves the pool's validity check on borrow).
+  /** Whether the writer lanes and the readers pin their connections: with `pin-connections = on` (off by default), when
+    * the pool size is known and leaves room for a lane and a reader (2 connections or more). Otherwise each of them
+    * borrows a connection for each operation (a lane: for each batch) and gives it back right after, as 0.9.x did: by
+    * default, with a pool of one connection, or with a data source of unknown size (set `maxConnections` to the
+    * connections the plugin may take from it to let its threads pin them).
+    *
+    * Pinning saves the pool's validity check on borrow, a round trip that HikariCP runs on a connection idle for more
+    * than 500 ms (its `com.zaxxer.hikari.aliveBypassWindowMs` system property, for every pool of the JVM), and keeps
+    * the database's sessions warm. It costs connections held for good: a pinned connection counts as in use for the
+    * pool, which then never shrinks back to its minimum idle, and its plugin finds a dead connection when a statement
+    * fails on it rather than when it borrows it.
     */
-  val pinsConnections: Boolean = poolSize.exists(_ >= 2)
+  val pinsConnections: Boolean = settings.pinConnections && poolSize.exists(_ >= 2)
 
   /** The number of writer lanes: `writer-lanes`, or by default a quarter of the pool, between 2 and 4 (1 for a pool of
     * fewer than 4 connections). Each lane pins a connection, and a lane batches every write queued behind the one it
@@ -98,7 +104,7 @@ final class PostgresDatabase private (
   /** How the lanes and readers keep their connections. */
   val pinning: PinningSettings = PinningSettings(settings, dataSource).copy(pin = pinsConnections)
 
-  if (!pinsConnections)
+  if (settings.pinConnections && !pinsConnections)
     poolSize match {
       case Some(size) =>
         log.warn(

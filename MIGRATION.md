@@ -22,8 +22,8 @@ latency of every persistence call. What it stores does not change:
    `DatabaseProvider` interface first: see
    [The database provider SPI](#the-database-provider-spi).
 4. If you wrote your own DAO, update its constructor: see [Custom DAOs](#custom-daos).
-5. Check the pool size of each database against the threads the plugin now pins: see
-   [Connections and threads](#connections-and-threads).
+5. Check the pool size of each database against the plugin's threads, and whether to pin their connections
+   (`db.pin-connections`, off by default): see [Connections and threads](#connections-and-threads).
 
 ## Breaking changes
 
@@ -120,6 +120,7 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 
 | Key | Default | Meaning |
 |---|---|---|
+| `db.pin-connections` | off | the lanes and readers borrow a connection for each operation, as 0.9.x did; on: they keep their connections |
 | `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections), at most the pool minus 1 | writer lanes of the journal |
 | `db.reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads, started on demand |
 | `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
@@ -130,7 +131,8 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 ### Connections and threads
 
 Slick ran every statement on its own executor (`numThreads` threads), borrowing a connection from the pool for each
-action. The plugin now owns its threads, each pinning one connection of the pool while the connection is healthy:
+action. The plugin now owns its threads, which borrow a connection for each batch or read, or, with
+`db.pin-connections = on`, each keep one connection of the pool while the connection is healthy:
 
 - **Writer lanes** (`db.writer-lanes`): each persistence id writes on one lane, chosen by the hash of the persistence
   id, so the writes of a persistent actor are inserted in order (0.9.x could run up to `parallelism` batches of the
@@ -138,31 +140,33 @@ action. The plugin now owns its threads, each pinning one connection of the pool
   round trip, no transaction. A failed INSERT fails every write of its batch (it is never retried, its outcome being
   unknown), and the lane replaces its connection.
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
-  read journal's queries. Started on demand, so a database only pins as many connections as it had concurrent reads.
-- A pinned connection skips the pool's validity check on borrow (one round trip once a connection sat idle more than
-  500 ms). An idle thread checks its connection every `connection-keepalive-interval`, off the critical path, and a
-  connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool right after its last use, so
-  that rotated credentials (IAM tokens) and failovers are picked up.
+  read journal's queries. Started on demand.
+- With `db.pin-connections = on`, a pinned connection skips the pool's validity check on borrow (one round trip once a
+  connection sat idle more than 500 ms). An idle thread checks its connection every `connection-keepalive-interval`,
+  off the critical path, and a connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool
+  right after its last use, so that rotated credentials (IAM tokens) and failovers are picked up. The pool then never
+  shrinks back to its minimum idle connections: by default the threads borrow and give back, as 0.9.x did.
 
 What to check:
 
-- Lanes plus readers can pin the whole pool, never more: by default the lanes take a quarter of it (2 to 4) and the
-  readers the rest, up to 8; configured `writer-lanes` and `reader-threads` are lowered to fit. Nothing else borrows
-  from the plugin's pool. Size `maxConnections` for your load as before; with a pool of 10 or 20, the defaults are 2 or
-  4 lanes and up to 8 readers.
-- A pool of one connection cannot hold a lane and a reader: the plugin's threads then borrow a connection for each
-  operation (with a warning), which works but costs the pool's validity check on borrow. Use 2 connections or more.
-- A pool shared with the application: the plugin's threads keep the connections they pinned, even while idle.
+- Size `maxConnections` for your load as before. By default the lanes are a quarter of the pool (2 to 4) and the
+  readers up to 8, and they borrow connections as they need them. Nothing else borrows from the plugin's pool.
+- Services where the latency of a persist after an idle period matters more than the connections held:
+  `db.pin-connections = on` makes the lanes and readers keep their connections. Back to back and with persists 200 ms
+  apart the latency is the same; after 700 ms idle, a pinned persist skips HikariCP's validity check on borrow, one
+  round trip (see [Connections and threads](docs/deadlocks.md)). Lanes plus readers then pin at most the whole pool
+  (configured `writer-lanes` and `reader-threads` are lowered to fit), a pool of one connection cannot hold a lane and
+  a reader (they borrow per operation then, with a warning), and a pool shared with the application keeps the
+  connections they pinned, even while idle.
 - A writer lane gives up on a statement after `db.writer-network-timeout` (30 s) without an answer, and replaces its
   connection: keep it above the journal's `circuit-breaker.call-timeout`.
 - Many persistent actors writing at once with `persistAsync` on a small pool: the default of 2 lanes runs fewer INSERTs
   in parallel than the `parallelism` of 0.9.x. In the journal perf specs (100 actors, a pool of 5, local database) 2
   lanes took 20 to 35% longer than 0.9.x on that burst, while 3 or 4 lanes matched or beat it; raise `writer-lanes` if
   your service has such bursts (each lane takes a connection from the readers).
-- HikariCP counts a pinned connection as in use: keep `leakDetectionThreshold` at 0, or above
-  `max-pinned-connection-lifetime`, or HikariCP reports every pinned connection as a leak.
-- Keep `maxLifetime` above twice `max-pinned-connection-lifetime` (the pinned lifetime is capped at half of it
-  otherwise).
+- With pinned connections, HikariCP counts a pinned connection as in use: keep `leakDetectionThreshold` at 0, or above
+  `max-pinned-connection-lifetime`, or HikariCP reports every pinned connection as a leak; and keep `maxLifetime` above
+  twice `max-pinned-connection-lifetime` (the pinned lifetime is capped at half of it otherwise).
 - Snapshots are deserialized on the reader thread that loaded them: a serializer relying on the thread context class
   loader sees that of the thread that started the reader.
 

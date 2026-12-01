@@ -1,6 +1,7 @@
 package org.apache.pekko.persistence.postgres
 package journal.dao
 
+import com.typesafe.config.ConfigValueFactory
 import io.circe.Json
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
@@ -27,6 +28,34 @@ class FlatJournalWritePathTest extends SharedActorSystemTestSpec("plain-applicat
   override def afterAll(): Unit = {
     database.close()
     super.afterAll()
+  }
+
+  // The connections of a database's pool that are in use, pinned ones included
+  private def activeConnections(db: PostgresDatabase): Int =
+    db.dataSource.unwrap(classOf[com.zaxxer.hikari.HikariDataSource]).getHikariPoolMXBean.getActiveConnections
+
+  "pin-connections" should "keep the lanes' and readers' connections when on, give them back after use when off" in {
+    def writeAndRead(db: PostgresDatabase): Unit = {
+      val dao = new FlatJournalDao(db, journalConfig, serialization)
+      val pids = (1 to 8).map(i => s"pin-$i-${UUID.randomUUID()}")
+      dao.asyncWriteMessages(pids.map(pid => AtomicWrite(PersistentRepr("e1", 1L, pid)))).futureValue shouldBe Nil
+      pids.foreach(pid => dao.highestSequenceNr(pid, 0L).futureValue shouldBe 1L)
+    }
+    val off =
+      DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(false)))
+    try {
+      off.pinsConnections shouldBe false
+      writeAndRead(off)
+      eventually(activeConnections(off) shouldBe 0)
+    } finally off.close()
+    val on =
+      DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(true)))
+    try {
+      on.pinsConnections shouldBe true
+      writeAndRead(on)
+      // the lanes that wrote and the readers that read keep their connections
+      activeConnections(on) should be > 0
+    } finally on.close()
   }
 
   private def orderingsBySequenceNr(pid: String): List[Long] =
@@ -154,8 +183,10 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
 
   it should "make the lane replace a connection that failed while creating partitions" in {
     // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
-    // connection, and every write of a new persistence id on that lane failed on it
-    val database = DatabaseExtension(system).database(cfg)
+    // connection, and every write of a new persistence id on that lane failed on it (with pinned connections: a
+    // borrowed one is checked by the pool after a failure)
+    val database =
+      DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(true)))
     val dao = new NestedPartitionsJournalDao(database, journalConfig, serialization)
     try {
       def write(pid: String) = dao.asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e1", 1L, pid))))

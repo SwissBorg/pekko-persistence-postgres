@@ -29,8 +29,8 @@ costs one round trip.
 ## Writer lanes
 
 The journal's writes run on writer lanes (`db.writer-lanes`; by default a quarter of the pool, between 2 and 4, or 1
-for a pool under 4 connections; at most the pool minus one). A lane is one thread with one pooled connection pinned to
-it while the connection is healthy.
+for a pool under 4 connections). A lane is one thread, which borrows a connection for each batch, or keeps one while
+it is healthy with `db.pin-connections = on` (see [Pinned connections](#pinned-connections)).
 
 - Writes are routed to a lane by the hash of their persistence id, so the writes of a persistent actor stay in order.
 - A lane takes the first write queued on it, drains whatever else is queued (up to `postgres-journal.batchSize` rows),
@@ -56,7 +56,8 @@ journal deletes and in-place updates, and the read journal's queries. A database
 store's own, say) gives its readers the whole pool; when the lanes start after the readers (a shared database whose
 snapshot store started first), the readers above the new limit stop as soon as they are idle.
 
-- Readers start on demand: a database only pins as many connections as it had concurrent reads.
+- Readers start on demand. With pinned connections, a database only pins as many connections as it had concurrent
+  reads.
 - A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each; with `replay-prefetch` (on by
   default) the first page comes in the same round trip as the highest sequence number.
 - A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
@@ -66,9 +67,29 @@ snapshot store started first), the readers above the new limit stop as soon as t
 
 ## Pinned connections
 
-A lane or reader keeps its connection between statements instead of borrowing one from the pool each time. This saves
-the validity check HikariCP runs on a connection that sat idle for more than 500 ms (one round trip, about a
-millisecond on a real network), and the borrow itself. To keep pinned connections safe:
+By default (`db.pin-connections = off`), each lane batch and each read borrows a connection and gives it back right
+after, like any other user of the pool: the pool shrinks back to its minimum idle connections when the plugin is quiet,
+and a dead connection is found by the pool's check on borrow rather than by a failing statement. With
+`db.pin-connections = on`, a lane or reader keeps its connection between statements instead. This saves the validity
+check HikariCP runs on a connection that sat idle for more than 500 ms (one round trip, about a millisecond on a real
+network), at the price of connections held for good.
+
+What it changes, measured against a local database (median latency of a persist):
+
+| | back to back | 200 ms between persists | 700 ms between persists |
+|---|---|---|---|
+| pinned | 0.245 ms | 1.19 ms | 1.44 ms |
+| borrow per batch | 0.245 ms | 1.25 ms | 1.84 ms |
+| borrow per batch, HikariCP's check skipped | 0.236 ms | 1.15 ms | 1.29 ms |
+| 0.9.x, single-statement INSERT | 0.266 ms | 1.66 ms | 2.39 ms |
+
+Recoveries take the same time either way. Borrowing per batch only costs the validity check, after a connection sat
+idle for more than 500 ms. HikariCP skips that check for a connection used more recently than its
+`com.zaxxer.hikari.aliveBypassWindowMs` system property (500 ms by default), so raising that property gives borrowing
+the latency of pinning, with the same trade-off (a dead connection found by a failing statement), but for every
+HikariCP pool of the JVM.
+
+To keep pinned connections safe:
 
 - A connection is validated when it is borrowed (by HikariCP, or with `isValid` for another kind of data source).
 - A thread idle for `db.connection-keepalive-interval` (10 s) checks its connection, off the critical path, and replaces
@@ -79,7 +100,7 @@ millisecond on a real network), and the borrow itself. To keep pinned connection
   (IAM tokens) and failovers reach the plugin's connections. A read or a write completes before its thread replaces
   the connection, so the borrow delays the thread's next statement, never the one that just ran.
 
-Consequences for the pool configuration:
+Consequences for the pool configuration, with pinned connections:
 
 - HikariCP counts a pinned connection as in use. Keep `leakDetectionThreshold` at 0, or above
   `max-pinned-connection-lifetime`, or HikariCP reports every pinned connection as a possible leak.
@@ -101,9 +122,9 @@ Consequences for the pool configuration:
 
 No thread of the plugin waits for another one while it holds a connection: a lane only waits for the database, and a
 reader never blocks inside a read waiting for another read. The threads never borrow a second connection either, and
-together they never pin more connections than the pool holds, so none waits for a connection another one keeps. When
-they cannot all pin one (a pool of one connection), they borrow per operation, and wait in the pool for one another
-as the users of any pool do.
+with pinned connections they never pin more connections than the pool holds, so none waits for a connection another
+one keeps. When they borrow per operation (by default, or when they cannot all pin one), they wait in the pool for one
+another as the users of any pool do, never while holding a connection.
 
 Closing a database tells its lanes and readers to stop and waits for them, 10 seconds at most in all: each completes
 the batch or read it is running, what is queued fails, and a thread still waiting for a connection after 2 seconds (the

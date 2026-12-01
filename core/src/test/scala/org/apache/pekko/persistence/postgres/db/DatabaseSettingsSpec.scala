@@ -190,6 +190,7 @@ class DatabaseSettingsSpec extends SimpleSpec {
     val settings = DatabaseSettings(ConfigFactory.empty)
     settings.writerLanes shouldBe None
     settings.readerThreads shouldBe None
+    settings.pinConnections shouldBe false
     settings.connectionKeepaliveInterval shouldBe DatabaseSettings.DefaultKeepaliveInterval
     settings.maxPinnedConnectionLifetime shouldBe DatabaseSettings.DefaultMaxPinnedLifetime
     settings.maxConnections shouldBe DatabaseSettings.DefaultMaxConnections
@@ -198,10 +199,25 @@ class DatabaseSettingsSpec extends SimpleSpec {
     settings.readerQueueSize shouldBe DatabaseSettings.DefaultQueueSize
   }
 
-  private def database(dataSource: javax.sql.DataSource, settings: String): PostgresDatabase =
-    PostgresDatabase(dataSource, ConfigFactory.parseString(s"db { $settings }"), allowShutdown = true, () => ())
+  // A database whose threads pin their connections where the pool allows it, unless told otherwise
+  private def database(dataSource: javax.sql.DataSource, settings: String, pin: Boolean = true): PostgresDatabase =
+    PostgresDatabase(
+      dataSource,
+      ConfigFactory.parseString(s"db { pin-connections = $pin\n $settings }"),
+      allowShutdown = true,
+      () => ()
+    )
 
-  "A database" should "size its lanes and readers from the pool" in {
+  "A database" should "borrow a connection per operation by default, whatever the pool size" in {
+    val db =
+      PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString("db.maxConnections = 6"), true, () => ())
+    db.pinsConnections shouldBe false
+    db.pinning.pin shouldBe false
+    // the readers do not hold connections, so the lanes leave them their default number
+    (db.writerLaneCount, db.readerThreadCount(withLanes = true)) shouldBe ((2, 8))
+  }
+
+  it should "size its lanes and readers from the pool" in {
     def sized(maxConnections: Int, extra: String = "") = {
       val db = database(TestDataSources.simple(), s"maxConnections = $maxConnections\n $extra")
       db.pinsConnections shouldBe true
