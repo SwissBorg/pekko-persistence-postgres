@@ -1,6 +1,6 @@
 package org.apache.pekko.persistence.postgres.db
 
-import com.typesafe.config.{Config, ConfigFactory}
+import com.typesafe.config.{Config, ConfigFactory, ConfigValueType}
 
 import java.util.concurrent.TimeUnit
 import scala.concurrent.duration.*
@@ -25,12 +25,15 @@ import scala.jdk.CollectionConverters.*
   * @param numThreadsSizesPool
   *   whether `numThreads` is the pool size when none is set, as with Slick for a shared database that the 0.9 reference
   *   configuration did not define
+  * @param legacyFallback
+  *   what this configuration still reads from the legacy `slick` block, if anything (see [[LegacyFallback]])
   */
 final class DatabaseSettings private (
     blocks: List[Config],
     legacyJndiName: Option[String],
     legacyJndiDbName: Option[String],
-    numThreadsSizesPool: Boolean
+    numThreadsSizesPool: Boolean,
+    val legacyFallback: Option[DatabaseSettings.LegacyFallback]
 ) {
   import DatabaseSettings.*
 
@@ -156,6 +159,76 @@ object DatabaseSettings {
   val DefaultMaxPinnedLifetime: FiniteDuration = 5.minutes
   val DefaultWriterNetworkTimeout: FiniteDuration = 30.seconds
 
+  /** What a plugin's configuration still reads from its legacy `slick` block, which 0.9.x read: the plugin
+    * warns about it once per database, so that a service can move its settings to the `db` block before a later
+    * version stops reading the legacy one. Only key names are kept, never values.
+    *
+    * @param origin
+    *   where the legacy block is defined (file and line, as Typesafe Config reports it)
+    * @param keysRead
+    *   the keys whose value comes from the legacy block, because the `db` block sets none of their names
+    * @param keysUnused
+    *   the keys of the legacy block that nothing reads: set in the `db` block too (under any of their names), or
+    *   ignored since the plugin no longer runs on Slick (`slick.profile`, `numThreads`, ...)
+    */
+  final case class LegacyFallback(origin: String, keysRead: List[String], keysUnused: List[String]) {
+    def message: String = {
+      val read =
+        if (keysRead.isEmpty) ""
+        else
+          s"it reads ${keysRead.mkString(", ")} from the legacy slick block ($origin). Move them to the plugin's db " +
+            "block: the slick block is only read as a fallback for configurations of 0.9.x, and a later " +
+            "version will stop reading it."
+      val unused =
+        if (keysUnused.isEmpty) ""
+        else s"${if (read.isEmpty) s"its legacy slick block ($origin) is no longer read: " else " "}" +
+          s"${keysUnused.mkString(", ")} ${if (keysUnused.size == 1) "is" else "are"} unused and can be removed."
+      read + unused
+    }
+  }
+
+  // Names of one setting: the HikariCP name and the legacy one, either of which a block may use
+  private val Aliases: List[Set[String]] = List(
+    Set("jdbcUrl", "url"),
+    Set("username", "user"),
+    Set("driverClassName", "driver"),
+    Set("dataSourceClassName", "dataSourceClass"),
+    Set("maximumPoolSize", "maxConnections"),
+    Set("minimumIdle", "minConnections"),
+    Set("keepaliveTime", "keepAliveTime"),
+    Set("transactionIsolation", "isolation"),
+    Set("initializationFailTimeout", "initializationFailFast")
+  )
+  private def namesOf(key: String): Set[String] = Aliases.find(_.contains(key)).getOrElse(Set(key))
+
+  // Keys of a plugin's legacy slick.db block that the plugin ignores: they configured Slick or its executor
+  private val IgnoredLegacyDbKeys: Set[String] =
+    Set("numThreads", "connectionPool", "keepAliveConnection", "autoCommit")
+
+  private def legacyFallbackOf(container: Config, db: Config, legacy: Config): Option[LegacyFallback] = {
+    val legacyDb = subConfig(legacy, "db")
+    // Top-level keys, except the properties block, whose properties merge one by one
+    val dbKeys: List[String] = legacyDb.root().keySet().asScala.toList.sorted.flatMap {
+      case "properties" if legacyDb.getValue("properties").valueType() == ConfigValueType.OBJECT =>
+        legacyDb.getConfig("properties").root().keySet().asScala.toList.sorted.map(p => s"properties.$p")
+      case key => List(key)
+    }
+    def setInDb(key: String): Boolean =
+      if (key.startsWith("properties.")) db.hasPath(s"properties.\"${key.stripPrefix("properties.")}\"")
+      else namesOf(key).exists(db.hasPath)
+    val (dbUnused, dbRead) =
+      dbKeys.partition(key => IgnoredLegacyDbKeys.contains(key) || setInDb(key))
+    // jndiName and jndiDbName may also sit in the slick block itself, where the db block wins
+    val jndi = List("jndiName", "jndiDbName").filter(key => legacy.hasPath(key))
+    val (jndiUnused, jndiRead) = jndi.partition(key => db.hasPath(key))
+    // Everything else in the slick block (profile, ...) configured Slick only
+    val other = legacy.root().keySet().asScala.toList.sorted.filterNot(key => key == "db" || jndi.contains(key))
+    val read = dbRead.map(k => s"slick.db.$k") ++ jndiRead.map(k => s"slick.$k")
+    val unused = dbUnused.map(k => s"slick.db.$k") ++ jndiUnused.map(k => s"slick.$k") ++ other.map(k => s"slick.$k")
+    if (read.isEmpty && unused.isEmpty) None
+    else Some(LegacyFallback(container.getValue("slick").origin().description(), read, unused))
+  }
+
   /** The settings of the database of a plugin configured in `container` (`postgres-journal`, ...). Its `db` block wins
     * over its legacy `slick.db` block (configuration fallback for 0.9.x); `jndiName` may also sit in the
     * legacy `slick` block or in the container itself.
@@ -164,14 +237,16 @@ object DatabaseSettings {
     * `slick.db` block of each plugin, so `numThreads` never sized the pool of a plugin.
     */
   def apply(container: Config): DatabaseSettings = {
+    val db = subConfig(container, "db")
     val legacy = subConfig(container, "slick")
     def legacyString(key: String): Option[String] =
       optString(legacy, key).orElse(optString(container, key))
     new DatabaseSettings(
-      List(subConfig(container, "db"), subConfig(legacy, "db")),
+      List(db, subConfig(legacy, "db")),
       legacyJndiName = legacyString("jndiName"),
       legacyJndiDbName = legacyString("jndiDbName"),
-      numThreadsSizesPool = false
+      numThreadsSizesPool = false,
+      legacyFallback = if (container.hasPath("slick")) legacyFallbackOf(container, db, legacy) else None
     )
   }
 
@@ -187,7 +262,9 @@ object DatabaseSettings {
       List(subConfig(container, "db")),
       legacyJndiName = optString(container, "jndiName"),
       legacyJndiDbName = optString(container, "jndiDbName"),
-      numThreadsSizesPool = name != "slick"
+      numThreadsSizesPool = name != "slick",
+      // A shared database is read from its db block, where 0.9.x read it too
+      legacyFallback = None
     )
 
   private def subConfig(config: Config, path: String): Config =

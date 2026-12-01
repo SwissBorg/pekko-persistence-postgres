@@ -274,4 +274,90 @@ class DatabaseSettingsSpec extends SimpleSpec {
       db.readerThreadCount shouldBe 2
     } finally db.close()
   }
+
+  "The legacy fallback" should "be absent without a slick block, and for a shared database" in {
+    DatabaseSettings(ConfigFactory.parseString("db.url = a")).legacyFallback shouldBe None
+    val shared = DatabaseSettings.forSharedDatabase("s", ConfigFactory.parseString("db.url = a, slick.db.url = b"))
+    shared.legacyFallback shouldBe None
+  }
+
+  it should "name the keys still read from slick, and those nothing reads any more" in {
+    val settings = DatabaseSettings(ConfigFactory.parseString("""
+        |db {
+        |  jdbcUrl = "jdbc:postgresql://new:5432/journal"
+        |  properties { a = 3 }
+        |}
+        |slick {
+        |  profile = "slick.jdbc.PostgresProfile$"
+        |  jndiName = "java:/legacy"
+        |  db {
+        |    url = "jdbc:postgresql://old:5432/journal"
+        |    user = "u"
+        |    password = "secret-value"
+        |    numThreads = 8
+        |    maxConnections = 7
+        |    properties { a = 1, b = 2 }
+        |  }
+        |}
+        |""".stripMargin))
+    val fallback = settings.legacyFallback.get
+    fallback.keysRead shouldBe List(
+      "slick.db.maxConnections",
+      "slick.db.password",
+      "slick.db.properties.b",
+      "slick.db.user",
+      "slick.jndiName"
+    )
+    // url is set in db as jdbcUrl, properties.a in db too; numThreads and profile only configured Slick
+    fallback.keysUnused shouldBe List("slick.db.numThreads", "slick.db.properties.a", "slick.db.url", "slick.profile")
+    fallback.message should include("slick.db.maxConnections")
+    fallback.message should include("can be removed")
+    // names only, never values
+    fallback.message should not include "secret-value"
+    fallback.message should not include "old:5432"
+    // the values still come from the right block
+    (settings.url, settings.user, settings.maxConnections, settings.properties) shouldBe
+      ((Some("jdbc:postgresql://new:5432/journal"), Some("u"), 7, Map("a" -> "3", "b" -> "2")))
+  }
+
+  it should "count a jndiName set in db as unused in slick, and report a slick block that is no longer read" in {
+    val fallback = DatabaseSettings(
+      ConfigFactory.parseString("db { url = a, jndiName = b }, slick { jndiName = c, db.numThreads = 4 }")
+    ).legacyFallback.get
+    fallback.keysRead shouldBe Nil
+    fallback.keysUnused shouldBe List("slick.db.numThreads", "slick.jndiName")
+    fallback.message should startWith("its legacy slick block")
+  }
+
+  it should "be logged once when the database is created" in {
+    import ch.qos.logback.classic.{Level, Logger => LogbackLogger}
+    import ch.qos.logback.classic.spi.ILoggingEvent
+    import ch.qos.logback.core.read.ListAppender
+    val logger = org.slf4j.LoggerFactory.getLogger(classOf[PostgresDatabase]).asInstanceOf[LogbackLogger]
+    val appender = new ListAppender[ILoggingEvent]
+    appender.start()
+    // whatever the test logging configuration filters
+    val level = logger.getLevel
+    logger.setLevel(Level.WARN)
+    logger.addAppender(appender)
+    try {
+      val config = ConfigFactory.parseString("db.maxConnections = 4, slick.db { url = a, user = u }")
+      val db = PostgresDatabase(TestDataSources.simple(), config, allowShutdown = true, () => ())
+      db.close()
+      val warnings = appender.list.toArray(Array.empty[ILoggingEvent]).toList.filter(_.getLevel == Level.WARN)
+      val legacy = warnings.map(_.getFormattedMessage).filter(_.contains("legacy slick block"))
+      legacy should have size 1
+      legacy.head should include("slick.db.url, slick.db.user")
+      // nothing for a configuration without a slick block
+      appender.list.clear()
+      PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString("db.maxConnections = 4"), true, () => ())
+        .close()
+      appender.list.toArray(Array.empty[ILoggingEvent]).toList.map(_.getFormattedMessage).filter(
+        _.contains("legacy slick block")
+      ) shouldBe empty
+    } finally {
+      logger.detachAppender(appender)
+      logger.setLevel(level)
+    }
+  }
 }

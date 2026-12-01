@@ -16,7 +16,8 @@ latency of every persistence call. What it stores does not change:
 
 1. Build with Scala 3 (Scala 2.13 is no longer published).
 2. Nothing else is required if you use the default database provider and DAOs: a configuration written for 0.9.x keeps
-   working through the `slick.db` fallback. Move the connection settings from `slick.db` to `db` when convenient.
+   working through the `slick.db` fallback, with a warning at startup that names the keys still read there. Move the
+   connection settings from `slick.db` to `db` when convenient.
 3. If you set `pekko-persistence-postgres.database-provider-fqcn` to your own provider, port it to the new
    `DatabaseProvider` interface first: see
    [The database provider SPI](#the-database-provider-spi).
@@ -88,6 +89,11 @@ also from the legacy `slick` block, so 0.9.x configurations keep working. Within
   failover setting), `isolateInternalQueries`, `allowPoolSuspension`, `keepAliveTime`, and the rest listed in
   `reference.conf`.
 - `jndiDbName` must now name a `javax.sql.DataSource` (Slick looked up a Slick `Database` there).
+- A plugin whose configuration still has a `slick` block logs one warning when its database is created: the keys it
+  still reads from that block, the keys there that nothing reads any more (set in `db` too, or ignored as above), and
+  the file and line of the block. Only key names are logged, never values. A later version will stop reading
+  `slick.db`: move the keys the warning names to `db` before then. Shared databases are read from their `db` block, as
+  in 0.9.x, and log nothing.
 - JNDI: the plugins that name the same data source now share one database (its threads, closed when the actor system
   terminates). Unless that data source is a HikariCP pool, set `maxConnections` to the number of connections the
   plugin may take from it: the plugin's threads then pin them; without it, they borrow a connection for each

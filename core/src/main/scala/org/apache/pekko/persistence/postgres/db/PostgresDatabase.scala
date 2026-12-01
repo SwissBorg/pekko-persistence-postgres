@@ -113,6 +113,9 @@ final class PostgresDatabase private (
         )
     }
 
+  // Once per database, so once per plugin unless plugins share it: the legacy keys this configuration still relies on
+  settings.legacyFallback.foreach(fallback => log.warn(s"$this: ${fallback.message}"))
+
   private def threadNamePrefix: String = s"pekko-persistence-postgres-${settings.poolName.getOrElse("db")}-$id"
 
   /** The writer lanes, started on first use. */

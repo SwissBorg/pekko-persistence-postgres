@@ -130,7 +130,9 @@ Versions up to 0.9.x ran on Slick and read their connection settings from `postg
 likewise for the other plugins). As a configuration fallback, a key missing from a plugin's `db` block is still read
 from its legacy `slick.db` block, so those configurations keep working unchanged; `slick.profile`, and the keys that
 only configured Slick (`numThreads`, `connectionPool`, `keepAliveConnection`, `autoCommit`), are ignored. `queueSize`
-now bounds the reads waiting for a reader thread. This is why `reference.conf`
+now bounds the reads waiting for a reader thread. A plugin whose configuration still relies on its `slick` block logs
+one warning per database, naming the keys it reads there (and those it no longer reads, which can go), with where the
+block is defined; move those keys to `db` before a later version stops reading `slick.db`. This is why `reference.conf`
 documents the `db` keys without setting them: a value there would win over a key of a legacy `slick.db` block.
 See [MIGRATION.md]({{ site.repo }}/MIGRATION.md) for the details.
 
