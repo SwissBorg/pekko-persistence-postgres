@@ -37,6 +37,13 @@ trait PersistentReprSerializer[T] {
 
   def serialize(persistentRepr: PersistentRepr, tags: Set[String]): Future[T]
 
+  /** Serializes the writes on the calling thread, when that needs no asynchronous step (for the journal: when the id of
+    * every tag is already known). None when it does: use [[serialize]] then. As with [[serialize]], each
+    * AtomicWrite gives the serialized rows of its events, or the failure of the first one that could not be
+    * serialized.
+    */
+  def serializeSynchronously(messages: Seq[AtomicWrite]): Option[Seq[Try[Seq[T]]]] = None
+
   /** deserialize into a PersistentRepr, a set of tags and a Long representing the global ordering of events
     */
   def deserialize(t: T): Try[(PersistentRepr, Long)]

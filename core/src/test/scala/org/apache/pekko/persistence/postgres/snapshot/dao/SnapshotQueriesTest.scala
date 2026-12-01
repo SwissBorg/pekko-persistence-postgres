@@ -1,120 +1,93 @@
 package org.apache.pekko.persistence.postgres.snapshot.dao
 
-import io.circe.{Json, JsonObject}
+import com.typesafe.config.ConfigFactory
+import org.apache.pekko.persistence.postgres.TablesTestSpec
 import org.apache.pekko.persistence.postgres.config.SnapshotConfig
-import org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotTables.SnapshotRow
-import org.apache.pekko.persistence.postgres.util.BaseQueryTest
 
-class SnapshotQueriesTest extends BaseQueryTest {
-  import org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile.api.*
+class SnapshotQueriesTest extends TablesTestSpec {
 
-  it should "create SQL query for selectAllByPersistenceId.delete" in withSnapshotQueries { queries =>
-    queries
-      .selectAllByPersistenceId("p1")
-      .delete shouldBeSQL """delete from "snapshot" where "snapshot"."persistence_id" = ?"""
+  private val queries = new SnapshotQueries(new SnapshotConfig(ConfigFactory.empty).snapshotTableConfiguration)
+
+  private val columns = """"persistence_id", "sequence_number", "created", "snapshot", "metadata""""
+  private val select = s"""select $columns from "snapshot" where "persistence_id" = ?"""
+
+  "SnapshotQueries" should "create SQL query for insertOrUpdate" in {
+    queries.insertOrUpdate shouldBe
+      s"""insert into "snapshot" ($columns) values (?, ?, ?, ?, ?) on conflict ("persistence_id", "sequence_number") do update set "created" = excluded."created", "snapshot" = excluded."snapshot", "metadata" = excluded."metadata""""
   }
 
-  it should "create SQL query for selectAllByPersistenceId" in withSnapshotQueries { queries =>
-    queries.selectAllByPersistenceId(
-      "p1"
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where "persistence_id" = ? order by "sequence_number" desc"""
+  it should "create SQL query for selectLatestByPersistenceId" in {
+    queries.selectLatestByPersistenceId shouldBe s"""$select order by "sequence_number" desc limit 1"""
   }
 
-  it should "create SQL query for insertOrUpdate" in withSnapshotQueries { queries =>
-    queries.insertOrUpdate(
-      SnapshotRow("p1", 32L, 1333L, Array.ofDim(0), emptyJson)
-    ) shouldBeSQL """insert into "snapshot" ("persistence_id","sequence_number","created","snapshot","metadata") values (?,?,?,?,?) on conflict ("persistence_id", "sequence_number") do update set "created"=EXCLUDED."created","snapshot"=EXCLUDED."snapshot","metadata"=EXCLUDED."metadata""""
+  it should "create SQL query for selectOneByPersistenceIdAndMaxTimestamp" in {
+    queries.selectOneByPersistenceIdAndMaxTimestamp shouldBe
+      s"""$select and "created" <= ? order by "sequence_number" desc limit 1"""
   }
 
-  it should "create SQL query for selectLatestByPersistenceId" in withSnapshotQueries { queries =>
-    queries.selectLatestByPersistenceId(
-      "p1"
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where "persistence_id" = ? order by "sequence_number" desc limit 1"""
+  it should "create SQL query for selectOneByPersistenceIdAndMaxSequenceNr" in {
+    queries.selectOneByPersistenceIdAndMaxSequenceNr shouldBe
+      s"""$select and "sequence_number" <= ? order by "sequence_number" desc limit 1"""
   }
 
-  it should "create SQL query for selectByPersistenceIdAndSequenceNr" in withSnapshotQueries { queries =>
-    queries.selectByPersistenceIdAndSequenceNr(
-      "p1",
-      11L
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where ("persistence_id" = ?) and ("sequence_number" = ?) order by "sequence_number" desc"""
+  it should "create SQL query for selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp" in {
+    queries.selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp shouldBe
+      s"""$select and "sequence_number" <= ? and "created" <= ? order by "sequence_number" desc limit 1"""
   }
 
-  it should "create SQL query for selectByPersistenceIdAndSequenceNr.delete" in withSnapshotQueries { queries =>
-    queries
-      .selectByPersistenceIdAndSequenceNr("p1", 11L)
-      .delete shouldBeSQL """delete from "snapshot" where ("snapshot"."persistence_id" = ?) and ("snapshot"."sequence_number" = ?)"""
+  it should "create SQL query for deleteAllByPersistenceId" in {
+    queries.deleteAllByPersistenceId shouldBe """delete from "snapshot" where "persistence_id" = ?"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxTimestamp" in withSnapshotQueries { queries =>
-    queries.selectByPersistenceIdUpToMaxTimestamp(
-      "p1",
-      11L
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where ("persistence_id" = ?) and ("created" <= ?) order by "sequence_number" desc"""
+  it should "create SQL query for deleteByPersistenceIdAndSequenceNr" in {
+    queries.deleteByPersistenceIdAndSequenceNr shouldBe
+      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" = ?"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxTimestamp.delete" in withSnapshotQueries { queries =>
-    queries
-      .selectByPersistenceIdUpToMaxTimestamp("p1", 11L)
-      .delete shouldBeSQL """delete from "snapshot" where ("snapshot"."persistence_id" = ?) and ("snapshot"."created" <= ?)"""
+  it should "create SQL query for deleteByPersistenceIdUpToMaxTimestamp" in {
+    queries.deleteByPersistenceIdUpToMaxTimestamp shouldBe
+      """delete from "snapshot" where "persistence_id" = ? and "created" <= ?"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxSequenceNr" in withSnapshotQueries { queries =>
-    queries.selectByPersistenceIdUpToMaxSequenceNr(
-      "p1",
-      11L
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where ("persistence_id" = ?) and ("sequence_number" <= ?) order by "sequence_number" desc"""
+  it should "create SQL query for deleteByPersistenceIdUpToMaxSequenceNr" in {
+    queries.deleteByPersistenceIdUpToMaxSequenceNr shouldBe
+      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" <= ?"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxSequenceNr.delete" in withSnapshotQueries { queries =>
-    queries
-      .selectByPersistenceIdUpToMaxSequenceNr("p1", 11L)
-      .delete shouldBeSQL """delete from "snapshot" where ("snapshot"."persistence_id" = ?) and ("snapshot"."sequence_number" <= ?)"""
+  it should "create SQL query for deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp" in {
+    queries.deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp shouldBe
+      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" <= ? and "created" <= ?"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp" in withSnapshotQueries {
-    queries =>
-      queries.selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp(
-        "p1",
-        11L,
-        23L
-      ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where (("persistence_id" = ?) and ("sequence_number" <= ?)) and ("created" <= ?) order by "sequence_number" desc"""
+  it should "use the table and column names of the snapshot store configuration" in {
+    val configured = new SnapshotQueries(snapshotConfig.snapshotTableConfiguration)
+    // TablesTestSpec configures no schema and no metadata column name: the defaults apply
+    configured.selectLatestByPersistenceId shouldBe s"""$select order by "sequence_number" desc limit 1"""
   }
 
-  it should "create SQL query for selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp.delete" in withSnapshotQueries {
-    queries =>
-      queries
-        .selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp("p1", 11L, 23L)
-        .delete shouldBeSQL """delete from "snapshot" where (("snapshot"."persistence_id" = ?) and ("snapshot"."sequence_number" <= ?)) and ("snapshot"."created" <= ?)"""
+  it should "qualify the table with its schema and quote every identifier" in {
+    val custom = new SnapshotQueries(new SnapshotConfig(ConfigFactory.parseString("""
+        |tables.snapshot {
+        |  tableName = "Snapshot V2"
+        |  schemaName = "My Schema"
+        |  columnNames {
+        |    persistenceId = "pid"
+        |    sequenceNumber = "seqNr"
+        |    created = "createdAt"
+        |    snapshot = "payload"
+        |    metadata = "meta"
+        |  }
+        |}""".stripMargin)).snapshotTableConfiguration)
+    custom.selectOneByPersistenceIdAndMaxSequenceNr shouldBe
+      """select "pid", "seqNr", "createdAt", "payload", "meta" from "My Schema"."Snapshot V2" where "pid" = ? and "seqNr" <= ? order by "seqNr" desc limit 1"""
+    custom.insertOrUpdate shouldBe
+      """insert into "My Schema"."Snapshot V2" ("pid", "seqNr", "createdAt", "payload", "meta") values (?, ?, ?, ?, ?) on conflict ("pid", "seqNr") do update set "createdAt" = excluded."createdAt", "payload" = excluded."payload", "meta" = excluded."meta""""
   }
 
-  it should "create SQL query for selectOneByPersistenceIdAndMaxTimestamp" in withSnapshotQueries { queries =>
-    queries.selectOneByPersistenceIdAndMaxTimestamp(
-      "p1",
-      11L
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where ("persistence_id" = ?) and ("created" <= ?) order by "sequence_number" desc limit 1"""
-  }
-
-  it should "create SQL query for selectOneByPersistenceIdAndMaxSequenceNr" in withSnapshotQueries { queries =>
-    queries.selectOneByPersistenceIdAndMaxSequenceNr(
-      "p1",
-      23L
-    ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where ("persistence_id" = ?) and ("sequence_number" <= ?) order by "sequence_number" desc limit 1"""
-  }
-
-  it should "create SQL query for selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp" in withSnapshotQueries {
-    queries =>
-      queries.selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp(
-        "p1",
-        11L,
-        23L
-      ) shouldBeSQL """select "persistence_id", "sequence_number", "created", "snapshot", "metadata" from "snapshot" where (("persistence_id" = ?) and ("sequence_number" <= ?)) and ("created" <= ?) order by "sequence_number" desc limit 1"""
-  }
-
-  lazy val emptyJson: Json = Json.fromJsonObject(JsonObject.empty)
-
-  private def withSnapshotQueries(f: SnapshotQueries => Unit): Unit = {
-    withActorSystem { implicit system =>
-      f(new SnapshotQueries(new SnapshotConfig(cfg).snapshotTableConfiguration))
-    }
+  it should "double the quotes inside an identifier" in {
+    val custom = new SnapshotQueries(
+      new SnapshotConfig(ConfigFactory.parseString("tables.snapshot.tableName = \"snap\\\"shot\"")).snapshotTableConfiguration
+    )
+    custom.deleteAllByPersistenceId shouldBe "delete from \"snap\"\"shot\" where \"persistence_id\" = ?"
   }
 }

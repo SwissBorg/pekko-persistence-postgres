@@ -6,61 +6,77 @@
 package org.apache.pekko.persistence.postgres.snapshot.dao
 
 import org.apache.pekko.persistence.postgres.config.SnapshotTableConfiguration
-import org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotTables.SnapshotRow
 
-class SnapshotQueries(override val snapshotTableCfg: SnapshotTableConfiguration) extends SnapshotTables {
-  import org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile.api.*
+/** The statements of the snapshot store, as SQL texts built once from the table configuration.
+  *
+  * Each one is a single statement, run in auto-commit mode: one round trip to the database, no transaction. The DAO
+  * runs them with plain JDBC on a reader thread (see [[org.apache.pekko.persistence.postgres.db.Jdbc]]), setting the
+  * parameters each documents in its order, and reading the rows of the selects with
+  * [[org.apache.pekko.persistence.postgres.db.RowCodecs.readSnapshotRow]].
+  *
+  * The selects find the most recent snapshot matching the criteria through the primary key
+  * `(persistence_id, sequence_number)`, read backwards.
+  */
+class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
+  import SnapshotQueries.*
 
-  private val SnapshotTableC = Compiled(SnapshotTable)
+  private val names = snapshotTableCfg.columnNames
+  private val table: String = (snapshotTableCfg.schemaName.toList :+ snapshotTableCfg.tableName).map(quote).mkString(".")
+  private val persistenceId = quote(names.persistenceId)
+  private val sequenceNumber = quote(names.sequenceNumber)
+  private val created = quote(names.created)
+  private val snapshot = quote(names.snapshot)
+  private val metadata = quote(names.metadata)
+  // The columns of RowCodecs.readSnapshotRow and setSnapshotRow, in their order
+  private val columns = List(persistenceId, sequenceNumber, created, snapshot, metadata).mkString(", ")
 
-  def insertOrUpdate(snapshotRow: SnapshotRow) =
-    SnapshotTableC.insertOrUpdate(snapshotRow)
+  private val select = s"select $columns from $table where $persistenceId = ?"
+  private val delete = s"delete from $table where $persistenceId = ?"
+  private val latest = s"order by $sequenceNumber desc limit 1"
 
-  private def _selectAllByPersistenceId(persistenceId: Rep[String]) =
-    SnapshotTable.filter(_.persistenceId === persistenceId).sortBy(_.sequenceNumber.desc)
-  val selectAllByPersistenceId = Compiled(_selectAllByPersistenceId _)
+  /** `persistence_id, sequence_number, created, snapshot, metadata`: inserts a snapshot, or replaces the one saved
+    * with the same persistence id and sequence number.
+    */
+  val insertOrUpdate: String =
+    s"insert into $table ($columns) values (?, ?, ?, ?, ?) on conflict ($persistenceId, $sequenceNumber) " +
+      s"do update set $created = excluded.$created, $snapshot = excluded.$snapshot, $metadata = excluded.$metadata"
 
-  private def _selectLatestByPersistenceId(persistenceId: Rep[String]) =
-    _selectAllByPersistenceId(persistenceId).take(1)
-  val selectLatestByPersistenceId = Compiled(_selectLatestByPersistenceId _)
+  /** `persistence_id`: the most recent snapshot of a persistence id. */
+  val selectLatestByPersistenceId: String = s"$select $latest"
 
-  private def _selectByPersistenceIdAndSequenceNr(persistenceId: Rep[String], sequenceNr: Rep[Long]) =
-    _selectAllByPersistenceId(persistenceId).filter(_.sequenceNumber === sequenceNr)
-  val selectByPersistenceIdAndSequenceNr = Compiled(_selectByPersistenceIdAndSequenceNr _)
+  /** `persistence_id, max created`: the most recent snapshot of a persistence id created at or before a timestamp. */
+  val selectOneByPersistenceIdAndMaxTimestamp: String = s"$select and $created <= ? $latest"
 
-  private def _selectByPersistenceIdUpToMaxTimestamp(persistenceId: Rep[String], maxTimestamp: Rep[Long]) =
-    _selectAllByPersistenceId(persistenceId).filter(_.created <= maxTimestamp)
-  val selectByPersistenceIdUpToMaxTimestamp = Compiled(_selectByPersistenceIdUpToMaxTimestamp _)
+  /** `persistence_id, max sequence_number`: the most recent snapshot of a persistence id at or below a sequence
+    * number.
+    */
+  val selectOneByPersistenceIdAndMaxSequenceNr: String = s"$select and $sequenceNumber <= ? $latest"
 
-  private def _selectByPersistenceIdUpToMaxSequenceNr(persistenceId: Rep[String], maxSequenceNr: Rep[Long]) =
-    _selectAllByPersistenceId(persistenceId).filter(_.sequenceNumber <= maxSequenceNr)
-  val selectByPersistenceIdUpToMaxSequenceNr = Compiled(_selectByPersistenceIdUpToMaxSequenceNr _)
+  /** `persistence_id, max sequence_number, max created`: the most recent snapshot of a persistence id at or below a
+    * sequence number and created at or before a timestamp.
+    */
+  val selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp: String =
+    s"$select and $sequenceNumber <= ? and $created <= ? $latest"
 
-  private def _selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp(
-      persistenceId: Rep[String],
-      maxSequenceNr: Rep[Long],
-      maxTimestamp: Rep[Long]
-  ) =
-    _selectByPersistenceIdUpToMaxSequenceNr(persistenceId, maxSequenceNr).filter(_.created <= maxTimestamp)
-  val selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp = Compiled(
-    _selectByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp _
-  )
+  /** `persistence_id`: deletes every snapshot of a persistence id. */
+  val deleteAllByPersistenceId: String = delete
 
-  private def _selectOneByPersistenceIdAndMaxTimestamp(persistenceId: Rep[String], maxTimestamp: Rep[Long]) =
-    _selectAllByPersistenceId(persistenceId).filter(_.created <= maxTimestamp).take(1)
-  val selectOneByPersistenceIdAndMaxTimestamp = Compiled(_selectOneByPersistenceIdAndMaxTimestamp _)
+  /** `persistence_id, sequence_number`: deletes the snapshot of a persistence id at a sequence number. */
+  val deleteByPersistenceIdAndSequenceNr: String = s"$delete and $sequenceNumber = ?"
 
-  private def _selectOneByPersistenceIdAndMaxSequenceNr(persistenceId: Rep[String], maxSequenceNr: Rep[Long]) =
-    _selectAllByPersistenceId(persistenceId).filter(_.sequenceNumber <= maxSequenceNr).take(1)
-  val selectOneByPersistenceIdAndMaxSequenceNr = Compiled(_selectOneByPersistenceIdAndMaxSequenceNr _)
+  /** `persistence_id, max created`: deletes the snapshots of a persistence id created at or before a timestamp. */
+  val deleteByPersistenceIdUpToMaxTimestamp: String = s"$delete and $created <= ?"
 
-  private def _selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp(
-      persistenceId: Rep[String],
-      maxSequenceNr: Rep[Long],
-      maxTimestamp: Rep[Long]
-  ) =
-    _selectByPersistenceIdUpToMaxSequenceNr(persistenceId, maxSequenceNr).filter(_.created <= maxTimestamp).take(1)
-  val selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp = Compiled(
-    _selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp _
-  )
+  /** `persistence_id, max sequence_number`: deletes the snapshots of a persistence id at or below a sequence number. */
+  val deleteByPersistenceIdUpToMaxSequenceNr: String = s"$delete and $sequenceNumber <= ?"
+
+  /** `persistence_id, max sequence_number, max created`: deletes the snapshots of a persistence id at or below a
+    * sequence number and created at or before a timestamp.
+    */
+  val deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp: String =
+    s"$delete and $sequenceNumber <= ? and $created <= ?"
+}
+
+object SnapshotQueries {
+  private def quote(identifier: String): String = "\"" + identifier.replace("\"", "\"\"") + "\""
 }

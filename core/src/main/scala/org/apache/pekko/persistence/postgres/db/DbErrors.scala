@@ -1,45 +1,24 @@
 package org.apache.pekko.persistence.postgres.db
 
-import org.slf4j.Logger
-
 import java.sql.SQLException
-import scala.concurrent.ExecutionContext
-import scala.util.{Failure, Success}
 
 object DbErrors {
-
-  import ExtendedPostgresProfile.api.*
 
   val PgDuplicateTable: String = "42P07"
   val PgUniqueViolation: String = "23505"
 
-  def withHandledPartitionErrors(logger: Logger, partitionDetails: String)(
-      dbio: DBIOAction[_, NoStream, Effect]
-  )(implicit ec: ExecutionContext): DBIOAction[Unit, NoStream, Effect] =
-    dbio.asTry.flatMap {
-      case Failure(ex: SQLException) if ex.getSQLState == PgDuplicateTable =>
-        logger.debug(s"Partition for $partitionDetails already exists")
-        DBIO.successful(())
-      case Failure(ex) =>
-        logger.error(s"Cannot create partition for $partitionDetails", ex)
-        DBIO.failed(ex)
-      case Success(_) =>
-        logger.debug(s"Created missing journal partition for $partitionDetails")
-        DBIO.successful(())
-    }
+  /** Whether a `CREATE ... IF NOT EXISTS` failed because another session created the same object at the same time. */
+  def isAlreadyExists(ex: SQLException): Boolean =
+    ex.getSQLState == PgDuplicateTable || ex.getSQLState == PgUniqueViolation
 
-  def withHandledIndexErrors(logger: Logger, indexDetails: String)(
-      dbio: DBIOAction[_, NoStream, Effect]
-  )(implicit ec: ExecutionContext): DBIOAction[Unit, NoStream, Effect] =
-    dbio.asTry.flatMap {
-      case Failure(ex: SQLException) if ex.getSQLState == PgUniqueViolation =>
-        logger.debug(s"Index $indexDetails already exists")
-        DBIO.successful(())
-      case Failure(ex) =>
-        logger.error(s"Cannot create index $indexDetails", ex)
-        DBIO.failed(ex)
-      case Success(_) =>
-        logger.debug(s"Created missing index $indexDetails")
-        DBIO.successful(())
-    }
+  /** Whether a failure means the connection cannot be trusted any more, rather than that one statement failed: an
+    * exception other than an `SQLException`, an `SQLException` without SQL state, or one of class 08 (connection
+    * exception) or 57 (operator intervention: the server is shutting down, the backend was terminated).
+    */
+  def isConnectionFailure(e: Throwable): Boolean = e match {
+    case sql: SQLException =>
+      val state = sql.getSQLState
+      state == null || state.startsWith("08") || state.startsWith("57")
+    case _ => true
+  }
 }

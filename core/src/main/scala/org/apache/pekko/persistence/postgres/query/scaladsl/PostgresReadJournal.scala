@@ -11,24 +11,27 @@ import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.{ExtendedActorSystem, Scheduler}
 import org.apache.pekko.persistence.{Persistence, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
-import org.apache.pekko.persistence.postgres.db.SlickExtension
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.journal.dao.FlowControl
-import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{GetMaxOrderingId, MaxOrderingId}
+import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{
+  AwaitMaxOrderingId,
+  GetMaxOrderingId,
+  MaxOrderingId
+}
 import org.apache.pekko.persistence.postgres.query.dao.ReadJournalDao
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao, TagIdResolver}
+import org.apache.pekko.persistence.postgres.util.PluginClasses
 import org.apache.pekko.persistence.query.{EventEnvelope, Offset, Sequence}
 import org.apache.pekko.persistence.query.scaladsl.*
 import org.apache.pekko.serialization.{Serialization, SerializationExtension}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
-import org.apache.pekko.stream.scaladsl.{Sink, Source}
+import org.apache.pekko.stream.scaladsl.Source
 import org.apache.pekko.util.Timeout
 import org.slf4j.LoggerFactory
-import slick.jdbc.JdbcBackend.*
 
 import scala.collection.immutable.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
-import scala.util.{Failure, Success}
 
 object PostgresReadJournal {
   final val Identifier = "postgres-read-journal"
@@ -54,31 +57,29 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
   // ActorSystem configuration. Otherwise, it will be resolved from the provided 'config'.
   private val eventAdapters = Persistence(system).adaptersFor(writePluginId, config)
 
+  /** The database the queries run on: the plugin's own, or a shared one (`use-shared-db`). */
+  val database: PostgresDatabase = DatabaseExtension(system).database(config)
+
   val readJournalDao: ReadJournalDao = {
-    val slickDb = SlickExtension(system).database(config)
-    val db = slickDb.database
     val tagIdResolver = new CachedTagIdResolver(
-      new SimpleTagDao(db, readJournalConfig.tagsTableConfiguration),
+      new SimpleTagDao(database, readJournalConfig.tagsTableConfiguration),
       readJournalConfig.tagsConfig
     )
-    if (readJournalConfig.addShutdownHook && slickDb.allowShutdown) {
+    if (readJournalConfig.addShutdownHook && database.allowShutdown) {
       system.registerOnTermination {
-        db.close()
+        database.close()
       }
     }
     val fqcn = readJournalConfig.pluginConfig.dao
     val args = Seq(
-      (classOf[Database], db),
+      (classOf[PostgresDatabase], database),
       (classOf[ReadJournalConfig], readJournalConfig),
       (classOf[Serialization], SerializationExtension(system)),
       (classOf[TagIdResolver], tagIdResolver),
       (classOf[ExecutionContext], ec),
       (classOf[Materializer], mat)
     )
-    system.dynamicAccess.createInstanceFor[ReadJournalDao](fqcn, args) match {
-      case Success(dao)   => dao
-      case Failure(cause) => throw cause
-    }
+    PluginClasses.create[ReadJournalDao](system, fqcn, args, "postgres-read-journal.dao")
   }
 
   // Started lazily to prevent the actor for querying the db if no eventsByTag queries are used
@@ -176,12 +177,12 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
     val batchSize = readJournalConfig.maxBufferSize
     readJournalDao
       .messagesWithBatch(persistenceId, fromSequenceNr, toSequenceNr, batchSize, refreshInterval)
-      .mapAsync(1)(reprAndOrdNr => Future.fromTry(reprAndOrdNr))
-      .mapConcat { case (repr, ordNr) =>
-        adaptEvents(repr).map(_ -> ordNr)
-      }
-      .map { case (repr, ordNr) =>
-        EventEnvelope(Sequence(ordNr), repr.persistenceId, repr.sequenceNr, repr.payload, repr.timestamp)
+      // One stage (fewer stages to materialize per query): a deserialization failure fails the stream
+      .mapConcat { reprAndOrdNr =>
+        val (repr, ordNr) = reprAndOrdNr.get
+        adaptEvents(repr).map { r =>
+          EventEnvelope(Sequence(ordNr), r.persistenceId, r.sequenceNr, r.payload, r.timestamp)
+        }
       }
   }
 
@@ -190,24 +191,6 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
     */
   override def currentEventsByTag(tag: String, offset: Offset): Source[EventEnvelope, NotUsed] =
     currentEventsByTag(tag, offset.value)
-
-  private def currentJournalEventsByTag(
-      tag: String,
-      offset: Long,
-      max: Long,
-      latestOrdering: MaxOrderingId
-  ): Source[EventEnvelope, NotUsed] = {
-    if (latestOrdering.maxOrdering < offset) Source.empty
-    else {
-      readJournalDao
-        .eventsByTag(tag, offset, math.min(offset + max, latestOrdering.maxOrdering), max)
-        .mapAsync(1)(Future.fromTry)
-        .mapConcat { case (repr, ordering) =>
-          adaptEvents(repr)
-            .map(r => EventEnvelope(Sequence(ordering), r.persistenceId, r.sequenceNr, r.payload, r.timestamp))
-        }
-    }
-  }
 
   /** @param terminateAfterOffset
     *   If None, the stream never completes. If a Some, then the stream will complete once a query has been executed
@@ -221,80 +204,107 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
   ): Source[EventEnvelope, NotUsed] = {
     import FlowControl.*
     import org.apache.pekko.pattern.ask
-    implicit val askTimeout: Timeout = Timeout(readJournalConfig.journalSequenceRetrievalConfiguration.askTimeout)
     val batchSize = readJournalConfig.maxBufferSize
+    val refreshInterval = readJournalConfig.refreshInterval
+    val askTimeout = readJournalConfig.journalSequenceRetrievalConfiguration.askTimeout
+    // An AwaitMaxOrderingId is answered after refreshInterval at the latest
+    val awaitTimeout = Timeout(refreshInterval + askTimeout)
 
     Source
-      .unfoldAsync[(Long, FlowControl), Seq[EventEnvelope]]((math.max(0L, offset), Continue)) { case (from, control) =>
-        def retrieveNextBatch() = {
-          for {
-            queryUntil <- journalSequenceActor.ask(GetMaxOrderingId).mapTo[MaxOrderingId]
-            xs <- currentJournalEventsByTag(tag, from, batchSize, queryUntil).runWith(Sink.seq)
-          } yield {
+      .unfoldAsync[(Long, FlowControl), Seq[(PersistentRepr, Long)]]((math.max(0L, offset), Continue)) {
+        case (from, control) =>
+          def retrieveNextBatch(
+              queryUntil: MaxOrderingId
+          ): Future[Option[((Long, FlowControl), Seq[(PersistentRepr, Long)])]] = {
             val to = from + batchSize
-            val highestOffset = xs.map(_.offset.value) match {
-              case Nil     => to
-              case offsets => offsets.max
-            }
-            val hasMoreEvents = {
-              highestOffset < queryUntil.maxOrdering
-            }
-            val nextControl: FlowControl =
-              terminateAfterOffset match {
-                // we may stop if target is behind queryUntil and we don't have more events to fetch
-                case Some(target) if !hasMoreEvents && target <= queryUntil.maxOrdering => Stop
-                // We may also stop if we have found an event with an offset >= target
-                case Some(target) if xs.exists(_.offset.value >= target) => Stop
-
-                // otherwise, disregarding if Some or None, we must decide how to continue
-                case _ =>
-                  if (hasMoreEvents) Continue else ContinueDelayed
+            // The window (from, min(to, maxOrdering)] holds no event when maxOrdering <= from: no query then
+            val events =
+              if (queryUntil.maxOrdering <= from) Future.successful(Nil)
+              else readJournalDao.eventsByTagBatch(tag, from, math.min(to, queryUntil.maxOrdering), batchSize)
+            events.map { results =>
+              // A deserialization failure fails the stream
+              val xs = results.map(_.get)
+              // The events come by ordering: the last one has the highest
+              val highestOffset = if (xs.isEmpty) to else xs.last._2
+              val hasMoreEvents = {
+                highestOffset < queryUntil.maxOrdering
               }
+              val nextControl: FlowControl =
+                terminateAfterOffset match {
+                  // we may stop if target is behind queryUntil and we don't have more events to fetch
+                  case Some(target) if !hasMoreEvents && target <= queryUntil.maxOrdering => Stop
+                  // We may also stop if we have found an event with an offset >= target
+                  case Some(target) if xs.exists(_._2 >= target) => Stop
 
-            val nextStartingOffset = (xs, queryUntil.maxOrdering) match {
-              case (Nil, 0L) =>
-                /* If `maxOrdering` is not known yet or journal is empty (min value for Postgres' bigserial is 1)
-                 * then we should not move the query window forward. Otherwise we might miss (skip) some events.
-                 * By setting nextStartingOffset to `from` we wait for either maxOrdering to be discovered or first
-                 * event to be persisted in the journal. */
-                from
-              case (Nil, maxOrdering) if maxOrdering < from =>
-                /* In case of either `maxOrdering` is not yet discovered or journal didn't reach the offset - we should
-                 * wait for either maximum ordering value to be eventually discovered or journal to reach
-                 * the requested offset */
-                from
-              case (Nil, maxOrdering) =>
-                /* If no events matched the tag between `from` and `to` (`from + batchSize`) and `maxOrdering` then
-                 * there is no need to execute the exact same query again. We can continue querying from `to`,
-                 * which will save some load on the db. */
-                math.min(to, maxOrdering)
-              case _ =>
-                // Continue querying from the largest offset
-                highestOffset
-            }
+                  // otherwise, disregarding if Some or None, we must decide how to continue
+                  case _ =>
+                    if (hasMoreEvents) Continue else ContinueDelayed
+                }
 
-            log.trace(
-              s"tag = $tag => ($nextStartingOffset, $nextControl), [highestOffset = $highestOffset, maxOrdering = ${queryUntil.maxOrdering}, hasMoreEvents = $hasMoreEvents, results = ${xs.size}, from = $from]"
-            )
-            Some((nextStartingOffset, nextControl), xs)
+              val nextStartingOffset =
+                if (xs.isEmpty) {
+                  if (queryUntil.maxOrdering == 0L) {
+                    /* If `maxOrdering` is not known yet or journal is empty (min value for Postgres' bigserial is 1)
+                     * then we should not move the query window forward. Otherwise we might miss (skip) some events.
+                     * By setting nextStartingOffset to `from` we wait for either maxOrdering to be discovered or first
+                     * event to be persisted in the journal. */
+                    from
+                  } else if (queryUntil.maxOrdering < from) {
+                    /* In case of either `maxOrdering` is not yet discovered or journal didn't reach the offset - we
+                     * should wait for either maximum ordering value to be eventually discovered or journal to reach
+                     * the requested offset */
+                    from
+                  } else {
+                    /* If no events matched the tag between `from` and `to` (`from + batchSize`) and `maxOrdering` then
+                     * there is no need to execute the exact same query again. We can continue querying from `to`,
+                     * which will save some load on the db. */
+                    math.min(to, queryUntil.maxOrdering)
+                  }
+                } else {
+                  // Continue querying from the largest offset
+                  highestOffset
+                }
+
+              log.trace(
+                s"tag = $tag => ($nextStartingOffset, $nextControl), [highestOffset = $highestOffset, maxOrdering = ${queryUntil.maxOrdering}, hasMoreEvents = $hasMoreEvents, results = ${xs.size}, from = $from]"
+              )
+              Some(((nextStartingOffset, nextControl), xs))
+            }(ExecutionContext.parasitic)
           }
-        }
 
-        control match {
-          case Stop            => Future.successful(None)
-          case Continue        => retrieveNextBatch()
-          case ContinueDelayed =>
-            org.apache.pekko.pattern.after(readJournalConfig.refreshInterval, system.scheduler)(retrieveNextBatch())
+          control match {
+            case Stop     => Future.successful(None)
+            case Continue =>
+              journalSequenceActor
+                .ask(GetMaxOrderingId)(Timeout(askTimeout))
+                .mapTo[MaxOrderingId]
+                .flatMap(retrieveNextBatch)(ExecutionContext.parasitic)
+            case ContinueDelayed =>
+              // Every event up to the max ordering id was queried: wait for the journal sequence actor to find a higher
+              // one, at most refreshInterval
+              journalSequenceActor
+                .ask(AwaitMaxOrderingId(from, refreshInterval))(awaitTimeout)
+                .mapTo[MaxOrderingId]
+                .flatMap(retrieveNextBatch)(ExecutionContext.parasitic)
+          }
+      }
+      .mapConcat { batch =>
+        batch.flatMap { case (repr, ordering) =>
+          adaptEvents(repr)
+            .map(r => EventEnvelope(Sequence(ordering), r.persistenceId, r.sequenceNr, r.payload, r.timestamp))
         }
       }
-      .mapConcat(identity)
   }
 
   def currentEventsByTag(tag: String, offset: Long): Source[EventEnvelope, NotUsed] = {
     Source
-      .futureSource(readJournalDao.maxJournalSequence().map { maxOrderingInDb =>
-        eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
-      })
+      .lazyFutureSource { () =>
+        readJournalDao
+          .maxJournalSequence()
+          .map { maxOrderingInDb =>
+            eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
+          }(ExecutionContext.parasitic)
+      }
       .mapMaterializedValue(_ => NotUsed)
   }
 

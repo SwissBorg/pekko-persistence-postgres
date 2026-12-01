@@ -18,10 +18,9 @@ import org.apache.pekko.persistence.JournalProtocol.{
 }
 import org.apache.pekko.persistence.journal.JournalSpec
 import org.apache.pekko.persistence.postgres.config.*
-import org.apache.pekko.persistence.postgres.db.SlickExtension
-import org.apache.pekko.persistence.postgres.journal.dao.JournalMetadataTable
+import org.apache.pekko.persistence.postgres.db.{Jdbc, TestDataSources}
 import org.apache.pekko.persistence.postgres.query.ScalaPostgresReadJournalOperations
-import org.apache.pekko.persistence.postgres.util.{ClasspathResources, DropCreate}
+import org.apache.pekko.persistence.postgres.util.DropCreate
 import org.apache.pekko.persistence.postgres.util.Schema.*
 import org.apache.pekko.persistence.query.Sequence
 import org.apache.pekko.testkit.TestProbe
@@ -38,7 +37,6 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
     with BeforeAndAfterAll
     with BeforeAndAfterEach
     with ScalaFutures
-    with ClasspathResources
     with DropCreate {
   override protected def supportsRejectingNonSerializableObjects: CapabilityFlag = true
 
@@ -50,16 +48,9 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
 
   lazy val journalConfig = new JournalConfig(cfg)
 
-  lazy val db = SlickExtension(system).database(cfg).database
-
   override def beforeAll(): Unit = {
     dropCreate(schemaType)
     super.beforeAll()
-  }
-
-  override def afterAll(): Unit = {
-    db.close()
-    super.afterAll()
   }
 
   private def writeSingleMessage(seqNr: Int, pid: String, sender: ActorRef, writerUuid: String) = {
@@ -140,29 +131,33 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
   }
 
   "An insert on the journal" must {
-    import org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile.api.*
-
-    val metadataTable = JournalMetadataTable(journalConfig.journalMetadataTableConfiguration)
     val UNSET_MIN_ORDERING = -1
+
+    // (max_sequence_number, min_ordering, max_ordering) of the persistence id in the journal metadata table
+    def metadata(perId: String): Option[(Long, Long, Long)] = {
+      val tableCfg = journalConfig.journalMetadataTableConfiguration
+      val table = (tableCfg.schemaName.toList :+ tableCfg.tableName).mkString(".")
+      TestDataSources.withConnection { c =>
+        Jdbc.option(c, s"select max_sequence_number, min_ordering, max_ordering from $table where persistence_id = ?")(
+          _.setString(1, perId)
+        )(rs => (rs.getLong(1), rs.getLong(2), rs.getLong(3)))
+      }
+    }
 
     "automatically insert journal metadata" in {
       // given
       val perId = "perId-meta-1"
       val sender = TestProbe()
-      val prevMetadataExists = db.run(metadataTable.filter(_.persistenceId === perId).exists.result).futureValue
+      val prevMetadataExists = metadata(perId).isDefined
 
       // when
       writeSingleMessage(1, perId, sender.ref, writerUuid)
 
       // then
-      val newMetadataExists = db.run(metadataTable.filter(_.persistenceId === perId).exists.result).futureValue
-      val maxOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxOrdering).result.head).futureValue
-      val minOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.minOrdering).result.head).futureValue
-
+      val newMetadata = metadata(perId)
       prevMetadataExists shouldBe false
-      newMetadataExists shouldBe true
+      newMetadata should not be empty
+      val (_, minOrdering, maxOrdering) = newMetadata.get
       // when its the first event the insert should take the ordering value and set that on the min and max_ordering columns
       maxOrdering shouldBe minOrdering
       minOrdering > 0 shouldBe true
@@ -173,24 +168,13 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
       val perId = "perId-meta-2"
       val sender = TestProbe()
       writeSingleMessage(1, perId, sender.ref, writerUuid)
-      val prevMaxSeqNr =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxSequenceNumber).result.head).futureValue
-      val prevMaxOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxOrdering).result.head).futureValue
-      val prevMinOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.minOrdering).result.head).futureValue
+      val (prevMaxSeqNr, prevMinOrdering, prevMaxOrdering) = metadata(perId).get
 
       // when
       writeSingleMessage(2, perId, sender.ref, writerUuid)
 
       // then
-      val newMaxSeqNr =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxSequenceNumber).result.head).futureValue
-      val newMaxOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxOrdering).result.head).futureValue
-      val newMinOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.minOrdering).result.head).futureValue
-
+      val (newMaxSeqNr, newMinOrdering, newMaxOrdering) = metadata(perId).get
       newMaxSeqNr shouldBe prevMaxSeqNr + 1
       newMaxOrdering shouldBe prevMaxOrdering + 1
       newMinOrdering shouldBe prevMinOrdering
@@ -202,25 +186,16 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
       val perId = "perId-meta-3"
       val sender = TestProbe()
       writeSingleMessage(1, perId, sender.ref, writerUuid)
-      val prevMaxSeqNr =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxSequenceNumber).result.head).futureValue
-      val prevMaxOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxOrdering).result.head).futureValue
+      val (prevMaxSeqNr, _, prevMaxOrdering) = metadata(perId).get
 
       // when
       // simulate case where metadata does not exist, but persistenceId already has events
-      db.run(metadataTable.filter(_.persistenceId === perId).delete).futureValue
+      TestDataSources.executeSql(s"delete from journal_metadata where persistence_id = '$perId'")
       // write new event of same persistenceId
       writeSingleMessage(2, perId, sender.ref, writerUuid)
 
       // then
-      val newMaxSeqNr =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxSequenceNumber).result.head).futureValue
-      val newMaxOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.maxOrdering).result.head).futureValue
-      val newMinOrdering =
-        db.run(metadataTable.filter(_.persistenceId === perId).map(_.minOrdering).result.head).futureValue
-
+      val (newMaxSeqNr, newMinOrdering, newMaxOrdering) = metadata(perId).get
       newMaxSeqNr shouldBe prevMaxSeqNr + 1
       newMaxOrdering shouldBe prevMaxOrdering + 1
       newMinOrdering shouldBe UNSET_MIN_ORDERING

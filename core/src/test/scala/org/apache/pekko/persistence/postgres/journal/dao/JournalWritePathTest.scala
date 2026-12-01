@@ -1,0 +1,227 @@
+package org.apache.pekko.persistence.postgres
+package journal.dao
+
+import io.circe.Json
+import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
+import org.apache.pekko.persistence.journal.Tagged
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase, TestDataSources}
+import org.apache.pekko.persistence.postgres.util.Schema
+import org.apache.pekko.persistence.postgres.util.Schema.{Partitioned, Plain}
+
+import java.util.UUID
+import scala.collection.immutable.Seq
+import scala.concurrent.duration.*
+
+class FlatJournalWritePathTest extends SharedActorSystemTestSpec("plain-application.conf") {
+  implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = 30.seconds)
+
+  private var database: PostgresDatabase = _
+  private lazy val dao = new FlatJournalDao(database, journalConfig, serialization)
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    dropCreate(Plain)
+    database = DatabaseExtension(system).database(cfg)
+  }
+
+  override def afterAll(): Unit = {
+    database.close()
+    super.afterAll()
+  }
+
+  private def orderingsBySequenceNr(pid: String): List[Long] =
+    TestDataSources.queryLongs(s"select ordering from journal where persistence_id = '$pid' order by sequence_number")
+
+  "The journal write path" should "keep the writes of a persistence id in order when one waits for a new tag id" in {
+    val pid = s"order-${UUID.randomUUID()}"
+    // the first write needs a tag id that is not cached: it takes the asynchronous path, the second one would not
+    val first = dao.asyncWriteMessages(
+      Seq(AtomicWrite(PersistentRepr(Tagged("e1", Set(s"tag-${UUID.randomUUID()}")), 1L, pid)))
+    )
+    val second = dao.asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e2", 2L, pid))))
+    first.futureValue shouldBe Nil
+    second.futureValue shouldBe Nil
+    val orderings = orderingsBySequenceNr(pid)
+    orderings should have size 2
+    orderings shouldBe orderings.sorted
+  }
+
+  it should "write the rows of a call carrying several persistence ids" in {
+    val pids = List(s"a-${UUID.randomUUID()}", s"b-${UUID.randomUUID()}")
+    val writes = Seq(
+      AtomicWrite(PersistentRepr("a1", 1L, pids.head)),
+      AtomicWrite(PersistentRepr("b1", 1L, pids(1))),
+      AtomicWrite(PersistentRepr("a2", 2L, pids.head))
+    )
+    dao.asyncWriteMessages(writes).futureValue shouldBe Nil
+    pids.map(pid => orderingsBySequenceNr(pid).size) shouldBe List(2, 1)
+  }
+
+  it should "write the AtomicWrites that serialize, and report the one that does not" in {
+    val pid = s"serialization-${UUID.randomUUID()}"
+    val writes = Seq(
+      AtomicWrite(PersistentRepr("e1", 1L, pid)),
+      AtomicWrite(PersistentRepr(new Object, 2L, pid)),
+      AtomicWrite(PersistentRepr("e3", 3L, pid))
+    )
+    val result = dao.asyncWriteMessages(writes).futureValue
+    result.map(_.isSuccess) shouldBe List(true, false, true)
+    TestDataSources.queryLongs(s"select sequence_number from journal where persistence_id = '$pid' order by 1") shouldBe
+      List(1L, 3L)
+  }
+}
+
+class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-partitions-application.conf") {
+  implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = 30.seconds)
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    dropCreate(Schema.NestedPartitions)
+  }
+
+  private def job(pid: String, seqNrs: Seq[Long]): JournalWriteJob =
+    new JournalWriteJob(
+      seqNrs.map(seqNr => JournalRow(Long.MinValue, false, pid, seqNr, Array[Byte](1), Nil, Json.obj())),
+      Nil,
+      null
+    )
+
+  "The nested partitions" should "be created when missing, fail only the jobs whose partitions cannot be created" in {
+    val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+    // a table that is not partitioned under the name of the persistence id partition: its partitions cannot be attached
+    TestDataSources.executeSql("drop table if exists j_broken; create table j_broken (id int)")
+    val ok = job("ok", Seq(1999L, 2000L, 2001L))
+    val broken = job("broken", Seq(1L))
+    TestDataSources.withConnection { connection =>
+      partitions.attach(connection, Vector(ok, broken)) shouldBe Vector(ok)
+      broken.future.failed.futureValue shouldBe a[java.sql.SQLException]
+      new JournalRowsInsert(journalConfig.journalTableConfiguration).insert(connection, Vector(ok))
+    }
+    TestDataSources.queryLongs("select count(*) from journal where persistence_id = 'ok'") shouldBe List(3L)
+    TestDataSources.queryLongs(
+      "select count(*) from pg_inherits i join pg_class c on c.oid = i.inhrelid where c.relkind = 'r' and c.relname like 'j\\_ok\\_%'"
+    ) shouldBe List(2L)
+    TestDataSources.executeSql("drop table j_broken")
+  }
+
+  it should "not touch the database for partitions it knows exist" in {
+    val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+    TestDataSources.withConnection(connection => partitions.attach(connection, Vector(job("cached", Seq(1L, 2L)))))
+    val closed = TestDataSources.simple().getConnection
+    closed.close()
+    // a closed connection would fail any statement
+    val again = job("cached", Seq(3L))
+    partitions.attach(closed, Vector(again)) shouldBe Vector(again)
+    // a partition to create on a connection that failed: the lane must fail the batch and replace the connection
+    val missing = job("cached", Seq(2000L))
+    a[java.sql.SQLException] should be thrownBy partitions.attach(closed, Vector(missing))
+  }
+
+  it should "make the lane replace a connection that failed while creating partitions" in {
+    // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
+    // connection, and every write of a new persistence id on that lane failed on it
+    val database = DatabaseExtension(system).database(cfg)
+    val dao = new NestedPartitionsJournalDao(database, journalConfig, serialization)
+    try {
+      def write(pid: String) = dao.asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e1", 1L, pid))))
+      val lanes = database.writerLanes
+      val dead = s"dead-${UUID.randomUUID()}"
+      // new persistence ids on the same lane
+      def onSameLane(prefix: String) =
+        Iterator.continually(s"$prefix-${UUID.randomUUID()}").find(lanes.laneOf(_) == lanes.laneOf(dead)).get
+      val after = onSameLane("after")
+      // the lane has its connection
+      write(onSameLane("before")).futureValue shouldBe Nil
+      TestDataSources.executeSql(
+        "select pg_terminate_backend(pid) from pg_stat_activity " +
+          "where datname = current_database() and pid <> pg_backend_pid()"
+      )
+      // the pool checks a connection idle for 500 ms when it hands it out: its idle ones, killed too, are not reused
+      Thread.sleep(600)
+      write(dead).failed.futureValue shouldBe a[java.sql.SQLException]
+      write(after).futureValue shouldBe Nil
+      TestDataSources.queryLongs(s"select count(*) from journal where persistence_id = '$after'") shouldBe List(1L)
+    } finally database.close()
+  }
+}
+
+class PartitionedWritePathTest extends SharedActorSystemTestSpec("partitioned-application.conf") {
+  implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = 30.seconds)
+
+  private var database: PostgresDatabase = _
+  private var dao: PartitionedJournalDao = _
+  private val partitionSize = journalConfig.partitionsConfig.size.toLong
+
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    dropCreate(Partitioned)
+    database = DatabaseExtension(system).database(cfg)
+    dao = new PartitionedJournalDao(database, journalConfig, serialization)
+  }
+
+  override def afterEach(): Unit = {
+    database.close()
+    super.afterEach()
+  }
+
+  private def write(pid: String, seqNrs: Range): Unit =
+    dao
+      .asyncWriteMessages(Seq(AtomicWrite(seqNrs.map(seqNr => PersistentRepr(s"e$seqNr", seqNr.toLong, pid)))))
+      .futureValue shouldBe Nil
+
+  private def orderings(pid: String): List[Long] =
+    TestDataSources.queryLongs(s"select ordering from journal where persistence_id = '$pid' order by sequence_number")
+
+  private def partitions(): List[Long] =
+    TestDataSources.queryLongs(
+      "select substring(c.relname from 3)::bigint from pg_inherits i join pg_class c on c.oid = i.inhrelid " +
+        "join pg_class p on p.oid = i.inhparent where p.relname = 'journal' order by 1"
+    )
+
+  private def margin: Long =
+    new OrderingPartitions(journalConfig, database.writerLaneCount, org.slf4j.LoggerFactory.getLogger(getClass)).margin
+
+  "The partitioned layout" should "take the orderings from the sequence in the INSERT, without gaps" in {
+    val pid = s"p-${UUID.randomUUID()}"
+    (1 to 50).foreach(i => write(pid, (i * 3 - 2) to (i * 3)))
+    val written = orderings(pid)
+    written shouldBe (written.head until written.head + 150).toList
+  }
+
+  it should "create the partitions ahead of the highest ordering written, with their unique index" in {
+    val pid = s"p-${UUID.randomUUID()}"
+    write(pid, 1 to 1)
+    partitions() shouldBe (0L to (1 + margin) / partitionSize).toList
+    TestDataSources.queryLongs(
+      "select count(*) from pg_indexes where indexname = 'j_0_persistence_sequence_idx'"
+    ) shouldBe List(1L)
+    // far enough into the partitions created that the margin goes past them
+    val target = partitions().last * partitionSize + partitionSize - margin + 1
+    TestDataSources.executeSql(s"select setval('journal_ordering_seq', $target)")
+    write(pid, 2 to 2)
+    orderings(pid).last shouldBe target + 1
+    partitions() shouldBe (0L to (target + 1 + margin) / partitionSize).toList
+  }
+
+  it should "write rows that go past the partitions created ahead, at the price of a gap" in {
+    val pid = s"p-${UUID.randomUUID()}"
+    write(pid, 1 to 1)
+    // as if other nodes had written that many rows: the next INSERT fails for want of a partition, the lane creates it
+    // and inserts again
+    val target = (partitions().last + 3) * partitionSize + 10
+    TestDataSources.executeSql(s"select setval('journal_ordering_seq', $target)")
+    write(pid, 2 to 4)
+    val written = orderings(pid)
+    written should have size 4
+    written.drop(1).head should be > target
+    written.drop(1) shouldBe (written(1) until written(1) + 3).toList
+    partitions() should contain((written.last + margin) / partitionSize)
+  }
+
+  it should "write atomic writes of more rows than one INSERT takes, over several partitions" in {
+    val pid = s"p-${UUID.randomUUID()}"
+    write(pid, 1 to 2500)
+    val written = orderings(pid)
+    written shouldBe (written.head until written.head + 2500).toList
+  }
+}

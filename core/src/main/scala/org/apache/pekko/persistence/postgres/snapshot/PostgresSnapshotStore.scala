@@ -9,16 +9,15 @@ import com.typesafe.config.Config
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
 import org.apache.pekko.persistence.{SelectedSnapshot, SnapshotMetadata, SnapshotSelectionCriteria}
 import org.apache.pekko.persistence.postgres.config.SnapshotConfig
-import org.apache.pekko.persistence.postgres.db.{SlickDatabase, SlickExtension}
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotDao
+import org.apache.pekko.persistence.postgres.util.PluginClasses
 import org.apache.pekko.persistence.snapshot.SnapshotStore
 import org.apache.pekko.serialization.{Serialization, SerializationExtension}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
-import slick.jdbc.JdbcBackend.*
 
 import scala.collection.immutable.*
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
 
 object PostgresSnapshotStore {
   def toSelectedSnapshot(tupled: (SnapshotMetadata, Any)): SelectedSnapshot = tupled match {
@@ -34,22 +33,24 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
   implicit val mat: Materializer = SystemMaterializer(system).materializer
   val snapshotConfig = new SnapshotConfig(config)
 
-  val slickDb: SlickDatabase = SlickExtension(system).database(config)
-  def db: Database = slickDb.database
+  /** The snapshot store's database: its pool and reader threads, shared with the other plugins with `use-shared-db`. */
+  val database: PostgresDatabase = DatabaseExtension(system).database(config)
 
   val snapshotDao: SnapshotDao = {
     val fqcn = snapshotConfig.pluginConfig.dao
     val args = Seq(
-      (classOf[Database], db),
+      (classOf[PostgresDatabase], database),
       (classOf[SnapshotConfig], snapshotConfig),
       (classOf[Serialization], SerializationExtension(system)),
       (classOf[ExecutionContext], ec),
       (classOf[Materializer], mat)
     )
-    system.asInstanceOf[ExtendedActorSystem].dynamicAccess.createInstanceFor[SnapshotDao](fqcn, args) match {
-      case Success(dao)   => dao
-      case Failure(cause) => throw cause
-    }
+    PluginClasses.create[SnapshotDao](
+      system.asInstanceOf[ExtendedActorSystem],
+      fqcn,
+      args,
+      "postgres-snapshot-store.dao"
+    )
   }
 
   override def loadAsync(
@@ -67,16 +68,15 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
         snapshotDao.snapshotForMaxSequenceNrAndMaxTimestamp(persistenceId, maxSequenceNr, maxTimestamp)
     }
 
-    result.map(_.map(toSelectedSnapshot))
+    // A trivial map: no hop to the dispatcher on the way back to the recovering actor
+    result.map(_.map(toSelectedSnapshot))(ExecutionContext.parasitic)
   }
 
   override def saveAsync(metadata: SnapshotMetadata, snapshot: Any): Future[Unit] =
     snapshotDao.save(metadata, snapshot)
 
   override def deleteAsync(metadata: SnapshotMetadata): Future[Unit] =
-    for {
-      _ <- snapshotDao.delete(metadata.persistenceId, metadata.sequenceNr)
-    } yield ()
+    snapshotDao.delete(metadata.persistenceId, metadata.sequenceNr)
 
   override def deleteAsync(persistenceId: String, criteria: SnapshotSelectionCriteria): Future[Unit] = criteria match {
     case SnapshotSelectionCriteria(Long.MaxValue, Long.MaxValue, _, _) =>
@@ -90,9 +90,9 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
   }
 
   override def postStop(): Unit = {
-    if (slickDb.allowShutdown) {
+    if (database.allowShutdown) {
       // Since a (new) db is created when this actor (re)starts, we must close it when the actor stops
-      db.close()
+      database.close()
     }
     super.postStop()
   }

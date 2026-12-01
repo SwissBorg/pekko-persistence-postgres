@@ -2,17 +2,20 @@ package org.apache.pekko.persistence.postgres.journal.dao
 
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
-import org.apache.pekko.persistence.postgres.util.BaseQueryTest
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
 
-class JournalRowsInsertTest extends BaseQueryTest {
+class JournalRowsInsertTest extends AnyFlatSpec with Matchers {
 
-  it should "insert one row with one group of placeholders" in withActorSystem { _ =>
-    new JournalRowsInsert(journalConfig.journalTableConfiguration).statement(1) shouldBe
+  private val defaults = new JournalTableConfiguration(ConfigFactory.empty())
+
+  "The journal INSERT" should "insert one row with one group of placeholders" in {
+    new JournalRowsInsert(defaults).statement(1) shouldBe
       """insert into "journal" ("deleted","persistence_id","sequence_number","message","tags","metadata") values (?,?,?,?,?,?)"""
   }
 
-  it should "insert several rows with one statement" in withActorSystem { _ =>
-    new JournalRowsInsert(journalConfig.journalTableConfiguration).statement(3) shouldBe
+  it should "insert several rows with one statement" in {
+    new JournalRowsInsert(defaults).statement(3) shouldBe
       """insert into "journal" ("deleted","persistence_id","sequence_number","message","tags","metadata") values (?,?,?,?,?,?),(?,?,?,?,?,?),(?,?,?,?,?,?)"""
   }
 
@@ -27,5 +30,16 @@ class JournalRowsInsertTest extends BaseQueryTest {
 
     new JournalRowsInsert(cfg).statement(1) shouldBe
       """insert into "my_schema"."my_journal" ("deleted","persistence_id","seq_nr","message","tags","metadata") values (?,?,?,?,?,?)"""
+  }
+
+  it should "take the ordering from the sequence and return it, for the partitioned layout" in {
+    val insert = new JournalRowsInsert(defaults, Some("public.journal_ordering_seq"))
+    insert.returnsOrdering shouldBe true
+    insert.statement(1) shouldBe
+      """insert into "journal" ("ordering","deleted","persistence_id","sequence_number","message","tags","metadata") """ +
+      """values (nextval('public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
+    insert.statement(2) shouldBe
+      """insert into "journal" ("ordering","deleted","persistence_id","sequence_number","message","tags","metadata") """ +
+      """values (nextval('public.journal_ordering_seq'),?,?,?,?,?,?),(nextval('public.journal_ordering_seq'),?,?,?,?,?,?) returning "ordering""""
   }
 }

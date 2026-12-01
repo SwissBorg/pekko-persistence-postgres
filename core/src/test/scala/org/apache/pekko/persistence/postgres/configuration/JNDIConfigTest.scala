@@ -8,17 +8,17 @@ package org.apache.pekko.persistence.postgres.configuration
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.postgres.SimpleSpec
-import org.apache.pekko.persistence.postgres.db.SlickExtension
+import org.apache.pekko.persistence.postgres.db.DatabaseExtension
 
 class JNDIConfigTest extends SimpleSpec {
   "JNDI config" should "read the config and throw NoInitialContextException in case the JNDI resource is not available" in {
     withActorSystem("jndi-application.conf") { system =>
       val jdbcJournalConfig = system.settings.config.getConfig("postgres-journal")
-      val slickExtension = SlickExtension(system)
+      val databases = DatabaseExtension(system)
       intercept[javax.naming.NoInitialContextException] {
         // Since the JNDI resource is not actually available we expect a NoInitialContextException
         // This is an indication that the application actually attempts to load the configured JNDI resource
-        slickExtension.database(jdbcJournalConfig).database
+        databases.database(jdbcJournalConfig)
       }
     }
   }
@@ -26,11 +26,11 @@ class JNDIConfigTest extends SimpleSpec {
   "JNDI config for shared databases" should "read the config and throw NoInitialContextException in case the JNDI resource is not available" in {
     withActorSystem("jndi-shared-db-application.conf") { system =>
       val jdbcJournalConfig = system.settings.config.getConfig("postgres-journal")
-      val slickExtension = SlickExtension(system)
+      val databases = DatabaseExtension(system)
       intercept[javax.naming.NoInitialContextException] {
         // Since the JNDI resource is not actually available we expect a NoInitialContextException
         // This is an indication that the application actually attempts to load the configured JNDI resource
-        slickExtension.database(jdbcJournalConfig).database
+        databases.database(jdbcJournalConfig)
       }
     }
   }

@@ -9,7 +9,6 @@ import io.circe.{Decoder, Encoder}
 import org.apache.pekko.persistence.SnapshotMetadata
 import org.apache.pekko.persistence.postgres.serialization.SnapshotSerializer
 import org.apache.pekko.persistence.postgres.snapshot.dao.ByteArraySnapshotSerializer.Metadata
-import org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotTables.SnapshotRow
 import org.apache.pekko.serialization.{Serialization, Serializers}
 
 import scala.util.Try

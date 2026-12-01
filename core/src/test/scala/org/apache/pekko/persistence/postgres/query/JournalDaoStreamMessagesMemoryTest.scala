@@ -9,6 +9,7 @@ import com.typesafe.config.{ConfigValue, ConfigValueFactory}
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.JournalConfig
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.journal.dao.JournalDao
 import org.apache.pekko.persistence.postgres.util.Schema.{NestedPartitions, Partitioned, Plain, SchemaType}
 import org.apache.pekko.serialization.{Serialization, SerializationExtension}
@@ -18,7 +19,6 @@ import org.apache.pekko.stream.testkit.scaladsl.TestSink
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should
 import org.slf4j.LoggerFactory
-import slick.jdbc.JdbcBackend.Database
 
 import java.lang.management.{ManagementFactory, MemoryMXBean}
 import java.util.UUID
@@ -57,7 +57,8 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
 
   it should "stream events" in {
     withActorSystem { implicit system: ActorSystem =>
-      withDatabase { db =>
+      val database = DatabaseExtension(system).database(cfg)
+      try {
         implicit val mat: Materializer = SystemMaterializer(system).materializer
         implicit val ec: ExecutionContextExecutor = system.dispatcher
 
@@ -65,7 +66,7 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
         val dao = {
           val fqcn = journalConfig.pluginConfig.dao
           val args = Seq(
-            (classOf[Database], db),
+            (classOf[PostgresDatabase], database),
             (classOf[JournalConfig], journalConfig),
             (classOf[Serialization], SerializationExtension(system)),
             (classOf[ExecutionContext], ec),
@@ -152,7 +153,7 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
         (usedAfter - usedBefore) should be <= (10L * MB)
 
         probe.cancel()
-      }
+      } finally database.close()
     }
   }
 }

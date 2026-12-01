@@ -5,9 +5,8 @@ import org.apache.pekko.actor.{Actor, ActorRef, ActorSystem}
 import org.apache.pekko.persistence.{AtomicWrite, Persistence, PersistentImpl, PersistentRepr}
 import org.apache.pekko.persistence.JournalProtocol.*
 import org.apache.pekko.persistence.postgres.config.*
-import org.apache.pekko.persistence.postgres.db.SlickExtension
 import org.apache.pekko.persistence.postgres.journal.JournalPartitioningSpec.HugeBatchSmallPartitionConfig
-import org.apache.pekko.persistence.postgres.util.{ClasspathResources, DropCreate}
+import org.apache.pekko.persistence.postgres.util.DropCreate
 import org.apache.pekko.persistence.postgres.util.Schema.*
 import org.apache.pekko.testkit.TestProbe
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
@@ -36,7 +35,6 @@ abstract class JournalPartitioningSpec(schemaType: SchemaType)
     with BeforeAndAfterAll
     with BeforeAndAfterEach
     with ScalaFutures
-    with ClasspathResources
     with DropCreate {
 
   val config: Config = HugeBatchSmallPartitionConfig.withFallback(ConfigFactory.load(schemaType.configName))
@@ -51,8 +49,6 @@ abstract class JournalPartitioningSpec(schemaType: SchemaType)
 
   lazy val journalConfig = new JournalConfig(cfg)
 
-  lazy val db = SlickExtension(system).database(cfg).database
-
   def withFreshSchemaAndPlugin(f: (ActorRef, String) => Unit): Unit = {
     import org.apache.pekko.testkit.*
     dropCreate(schemaType)
@@ -61,11 +57,6 @@ abstract class JournalPartitioningSpec(schemaType: SchemaType)
     val writerUuid = UUID.randomUUID().toString
     f(journal, writerUuid)
     TestKit.shutdownActorSystem(system, 10.seconds.dilated.min(10.seconds))
-  }
-
-  override def afterAll(): Unit = {
-    db.close()
-    super.afterAll()
   }
 
   def supportsAtomicPersistAllOfSeveralEvents: Boolean = true

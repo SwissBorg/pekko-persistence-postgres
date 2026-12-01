@@ -6,41 +6,21 @@
 package org.apache.pekko.persistence.postgres.snapshot
 
 import com.typesafe.config.ConfigFactory
-import org.apache.pekko.persistence.postgres.config.*
-import org.apache.pekko.persistence.postgres.db.SlickDatabase
-import org.apache.pekko.persistence.postgres.util.{ClasspathResources, DropCreate}
-import org.apache.pekko.persistence.postgres.util.Schema.*
+import org.apache.pekko.persistence.postgres.db.TestDataSources
+import org.apache.pekko.persistence.postgres.util.ClasspathResources
 import org.apache.pekko.persistence.snapshot.SnapshotStoreSpec
-import org.scalatest.BeforeAndAfterAll
-import org.scalatest.concurrent.ScalaFutures
 
-import scala.concurrent.ExecutionContextExecutor
-import scala.concurrent.duration.*
-
-abstract class PostgresSnapshotStoreSpec(schemaType: SchemaType)
-    extends SnapshotStoreSpec(ConfigFactory.load(schemaType.configName))
-    with BeforeAndAfterAll
-    with ScalaFutures
-    with ClasspathResources
-    with DropCreate {
-  implicit val pc: PatienceConfig = PatienceConfig(timeout = 10.seconds)
-
-  implicit lazy val ec: ExecutionContextExecutor = system.dispatcher
-
-  lazy val cfg = system.settings.config.getConfig("postgres-journal")
-
-  lazy val journalConfig = new JournalConfig(cfg)
-
-  lazy val db = SlickDatabase.database(cfg, new SlickConfiguration(cfg.getConfig("slick")), "slick.db")
+abstract class PostgresSnapshotStoreSpec(configName: String)
+    extends SnapshotStoreSpec(ConfigFactory.load(configName))
+    with ClasspathResources {
 
   override def beforeAll(): Unit = {
-    dropCreate(schemaType)
+    TestDataSources.executeSql(fromClasspathAsString("schema/postgres/plain-schema.sql"))
     super.beforeAll()
-  }
-
-  override def afterAll(): Unit = {
-    db.close()
   }
 }
 
-class PlainSnapshotStoreSpec extends PostgresSnapshotStoreSpec(Plain)
+class PlainSnapshotStoreSpec extends PostgresSnapshotStoreSpec("plain-application.conf")
+
+/** The snapshot store on a database shared with the other plugins (`use-shared-db`), which it must not close. */
+class PlainSharedDbSnapshotStoreSpec extends PostgresSnapshotStoreSpec("plain-shared-db-application.conf")
