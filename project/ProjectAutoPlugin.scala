@@ -22,7 +22,7 @@ object ProjectAutoPlugin extends AutoPlugin {
       )
     )
 
-  override val projectSettings: Seq[Setting[_]] = commonCrossCompileSettings ++ Seq(
+  override val projectSettings: Seq[Setting[_]] = commonCompileSettings ++ Seq(
     Test / fork := true,
     Test / parallelExecution := false,
     Test / logBuffered := true,
@@ -60,21 +60,11 @@ object ProjectAutoPlugin extends AutoPlugin {
     "-release:17"
   )
 
-  private def commonCrossCompileSettings: Seq[Def.Setting[_]] = Seq(
+  private def commonCompileSettings: Seq[Def.Setting[_]] = Seq(
     scalaVersion := Dependencies.Scala3,
-    crossScalaVersions := Seq(Dependencies.Scala213, Dependencies.Scala3),
-    scalacOptions ++= {
-      (CrossVersion.partialVersion(scalaVersion.value) match {
-        case Some((3, _)) =>
-          commonScalacOptions ++ Seq(
-            // options dedicated for cross build / migration to Scala 3
-            "-source:3.0-migration"
-          )
-        case _ =>
-          commonScalacOptions ++ Seq(
-            "-Xsource:3"
-          )
-      })
-    }
+    scalacOptions ++= commonScalacOptions ++ Seq(
+      // the sources were written for Scala 2.13 and 3 until 0.9.x
+      "-source:3.0-migration"
+    )
   )
 }
