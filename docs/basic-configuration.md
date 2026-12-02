@@ -88,7 +88,7 @@ pool, and the threads the plugin runs on it. Every key is optional; the defaults
 | `queueSize` | 10000 | most reads waiting for a reader thread: a read is rejected at once beyond that |
 | `connection-keepalive-interval` | 10 s | an idle pinned connection is checked this often, off the critical path |
 | `max-pinned-connection-lifetime` | 5 min (at most half of `maxLifetime`) | a pinned connection is replaced after that long, right after its last use |
-| `writer-network-timeout` | 30 s | a writer lane gives up on a statement whose answer has not arrived after that long (0: never) |
+| `writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long; an INSERT given up on can still commit afterwards |
 
 The keys from `pin-connections` on are read from the `db` block whatever the
 [database provider](#customized-loading-of-the-db-connection). Within one block the HikariCP name of a key wins over

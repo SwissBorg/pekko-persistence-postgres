@@ -125,8 +125,8 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 | `db.reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads, started on demand |
 | `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
 | `db.max-pinned-connection-lifetime` | 5 min, at most half of `maxLifetime` | a pinned connection is replaced after that long |
-| `db.writer-network-timeout` | 30 s | a writer lane gives up on a statement whose answer has not arrived after that long |
-| `postgres-journal.replay-prefetch` | on | the first replay batch is read with the highest sequence number |
+| `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |
+| `postgres-journal.replay-prefetch` | off | the first replay batch is read with the highest sequence number; measure it on your journal first (see `reference.conf`) |
 
 ### Connections and threads
 
@@ -140,7 +140,10 @@ action. The plugin now owns its threads, which borrow a connection for each batc
   round trip, no transaction. A failed INSERT fails every write of its batch (it is never retried, its outcome being
   unknown), and the lane replaces its connection.
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
-  read journal's queries. Started on demand.
+  read journal's queries. Started on demand. Replayed events and read journal rows are deserialized on the reader
+  thread that read them, and a replay's event adapters run there too (0.9.x deserialized on the stream's dispatcher).
+  With `replay-prefetch` on, the first replay batch is deserialized where Pekko asks for the replay instead: on the
+  journal actor's dispatcher, a single pinned thread by default, so a burst of recoveries delays its persists.
 - With `db.pin-connections = on`, a pinned connection skips the pool's validity check on borrow (one round trip once a
   connection sat idle more than 500 ms). An idle thread checks its connection every `connection-keepalive-interval`,
   off the critical path, and a connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool
@@ -158,8 +161,11 @@ What to check:
   (configured `writer-lanes` and `reader-threads` are lowered to fit), a pool of one connection cannot hold a lane and
   a reader (they borrow per operation then, with a warning), and a pool shared with the application keeps the
   connections they pinned, even while idle.
-- A writer lane gives up on a statement after `db.writer-network-timeout` (30 s) without an answer, and replaces its
-  connection: keep it above the journal's `circuit-breaker.call-timeout`.
+- A writer lane waits for the outcome of its INSERT, as 0.9.x did, unless `db.writer-network-timeout` is set: then it
+  gives up after that long and replaces its connection, but the INSERT can still commit on the server afterwards,
+  after its writes were reported failed (and the persistent actor may recover without them, then fail its next write on
+  a duplicate sequence number). Rely on TCP keepalive and the driver's failure detection to find dead sockets; if you
+  set the timeout, keep it above the journal's `circuit-breaker.call-timeout`.
 - Many persistent actors writing at once with `persistAsync` on a small pool: the default of 2 lanes runs fewer INSERTs
   in parallel than the `parallelism` of 0.9.x. In the journal perf specs (100 actors, a pool of 5, local database) 2
   lanes took 20 to 35% longer than 0.9.x on that burst, while 3 or 4 lanes matched or beat it; raise `writer-lanes` if

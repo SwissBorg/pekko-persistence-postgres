@@ -195,7 +195,8 @@ class DatabaseSettingsSpec extends SimpleSpec {
     settings.maxPinnedConnectionLifetime shouldBe DatabaseSettings.DefaultMaxPinnedLifetime
     settings.maxConnections shouldBe DatabaseSettings.DefaultMaxConnections
     settings.configuredMaxConnections shouldBe None
-    settings.writerNetworkTimeout shouldBe Some(DatabaseSettings.DefaultWriterNetworkTimeout)
+    // off by default: an INSERT given up on could still commit after its writes were reported failed
+    settings.writerNetworkTimeout shouldBe None
     settings.readerQueueSize shouldBe DatabaseSettings.DefaultQueueSize
   }
 

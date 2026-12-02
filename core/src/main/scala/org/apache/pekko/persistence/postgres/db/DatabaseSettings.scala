@@ -125,7 +125,8 @@ final class DatabaseSettings private (
     duration("max-pinned-connection-lifetime").getOrElse(DefaultMaxPinnedLifetime)
 
   /** How long a writer lane waits for the database to answer before it gives up on its connection (the driver's
-    * network timeout, set on the lanes' connections): None (`0`) to wait forever.
+    * network timeout, set on the lanes' connections): None (`0`, the default) to wait for the outcome. An INSERT given
+    * up on can still commit afterwards, after its writes were reported failed, so this is off unless configured.
     */
   val writerNetworkTimeout: Option[FiniteDuration] =
     duration("writer-network-timeout").getOrElse(DefaultWriterNetworkTimeout) match {
@@ -163,7 +164,7 @@ object DatabaseSettings {
   val DefaultPinConnections: Boolean = false
   val DefaultKeepaliveInterval: FiniteDuration = 10.seconds
   val DefaultMaxPinnedLifetime: FiniteDuration = 5.minutes
-  val DefaultWriterNetworkTimeout: FiniteDuration = 30.seconds
+  val DefaultWriterNetworkTimeout: FiniteDuration = Duration.Zero
 
   /** What a plugin's configuration still reads from its legacy `slick` block, which 0.9.x read: the plugin
     * warns about it once per database, so that a service can move its settings to the `db` block before a later

@@ -38,11 +38,12 @@ it is healthy with `db.pin-connections = on` (see [Pinned connections](#pinned-c
 - `postgres-journal.bufferSize` bounds the writes queued on one lane: beyond it, a write fails at once.
 - On an `SQLException`, every write of the batch fails (a journal write failure: the plugin never retries a write whose
   outcome is unknown), the connection is discarded, and the lane borrows a fresh one for the next batch.
-- A lane gives up on a statement whose answer has not arrived after `db.writer-network-timeout` (30 s; the driver's
-  network timeout on the lanes' connections): a dead socket (a dropped NAT entry, a host gone without a reset) fails
-  the batch and the connection is replaced, instead of blocking the persistence ids of the lane until the process
-  restarts. Keep it above the journal's `circuit-breaker.call-timeout`, so that the plugin never fails a write the
-  journal still waits for.
+- By default a lane waits for the outcome of its INSERT, as 0.9.x did: a dead socket (a dropped NAT entry, a host gone
+  without a reset) is detected by TCP keepalive or by the driver, the AWS JDBC wrapper's failure detection for
+  instance. `db.writer-network-timeout` makes the lane give up after that long instead (the driver's network timeout
+  on the lanes' connections), but an INSERT given up on can still commit on the server afterwards: its writes were
+  reported failed, and the persistent actor may already have recovered without them and fail its next write on a
+  duplicate sequence number. Set it only with that in mind, above the journal's `circuit-breaker.call-timeout`.
 - The lanes start with the journal, so the first write does not wait for a connection to be borrowed.
 - The partitioned layouts create their partitions on the lane's own connection: the nested partitions layout a missing
   partition before the INSERT, the layout partitioned by `ordering` the next partitions ahead of need, after
@@ -58,8 +59,9 @@ snapshot store started first), the readers above the new limit stop as soon as t
 
 - Readers start on demand. With pinned connections, a database only pins as many connections as it had concurrent
   reads.
-- A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each; with `replay-prefetch` (on by
-  default) the first page comes in the same round trip as the highest sequence number.
+- A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each; with `replay-prefetch` (off by
+  default) the first page comes in the same round trip as the highest sequence number, and is deserialized where the
+  journal calls the replay, on the journal actor's dispatcher.
 - A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
   recovery, say), it runs on that same reader, on the same connection, with no extra hand-off.
 - An `SQLException` discards the reader's connection; the next read borrows a fresh one.

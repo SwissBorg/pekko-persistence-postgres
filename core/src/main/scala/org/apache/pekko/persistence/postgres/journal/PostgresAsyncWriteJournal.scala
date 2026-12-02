@@ -83,8 +83,10 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
         )
     }
 
-  /** Whether a recovery reads the first batch of its replay with the highest sequence number (`replay-prefetch`). */
-  private val replayPrefetch: Boolean = config.asBoolean("replay-prefetch", default = true)
+  /** Whether a recovery reads the first batch of its replay with the highest sequence number (`replay-prefetch`, off by
+    * default).
+    */
+  private val replayPrefetch: Boolean = config.asBoolean("replay-prefetch", default = false)
 
   // readHighestSequence must be performed after pending write for a persistenceId
   // when the persistent actor is restarted.

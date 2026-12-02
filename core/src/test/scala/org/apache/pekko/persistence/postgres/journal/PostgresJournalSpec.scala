@@ -278,5 +278,7 @@ class PlainJournalSpecSharedDb extends PostgresJournalSpec("plain-shared-db-appl
 class PlainJournalSpecPhysicalDelete extends PostgresJournalSpec("plain-application-with-hard-delete.conf", Plain)
 // The plugin's threads pin their connections (pin-connections = on; off by default)
 class PlainPinnedJournalSpec extends PostgresJournalSpec("plain-application-pinned.conf", Plain)
+// A recovery reads the first batch of its replay with the highest sequence number (replay-prefetch = on; off by default)
+class PlainPrefetchJournalSpec extends PostgresJournalSpec("plain-application-prefetch.conf", Plain)
 class PlainJournalSpecUseJournalMetadata
     extends PostgresJournalSpec("plain-application-with-use-journal-metadata.conf", Plain)
