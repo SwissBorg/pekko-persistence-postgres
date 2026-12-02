@@ -30,8 +30,12 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   // The columns of RowCodecs.readSnapshotRow and setSnapshotRow, in their order
   private val columns = List(persistenceId, sequenceNumber, created, snapshot, metadata).mkString(", ")
 
+  // Columns qualified with the table's name, as 0.9.x (Slick) wrote the WHERE clauses of its deletes: the same parse
+  // tree, so the same fingerprint in pg_stat_statements and pganalyze as before
+  private def inTable(column: String): String = s"${quote(snapshotTableCfg.tableName)}.${quote(column)}"
+
   private val select = s"select $columns from $table where $persistenceId = ?"
-  private val delete = s"delete from $table where $persistenceId = ?"
+  private val delete = s"delete from $table where ${inTable(names.persistenceId)} = ?"
   private val latest = s"order by $sequenceNumber desc limit 1"
 
   /** `persistence_id, sequence_number, created, snapshot, metadata`: inserts a snapshot, or replaces the one saved
@@ -62,19 +66,19 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   val deleteAllByPersistenceId: String = delete
 
   /** `persistence_id, sequence_number`: deletes the snapshot of a persistence id at a sequence number. */
-  val deleteByPersistenceIdAndSequenceNr: String = s"$delete and $sequenceNumber = ?"
+  val deleteByPersistenceIdAndSequenceNr: String = s"$delete and ${inTable(names.sequenceNumber)} = ?"
 
   /** `persistence_id, max created`: deletes the snapshots of a persistence id created at or before a timestamp. */
-  val deleteByPersistenceIdUpToMaxTimestamp: String = s"$delete and $created <= ?"
+  val deleteByPersistenceIdUpToMaxTimestamp: String = s"$delete and ${inTable(names.created)} <= ?"
 
   /** `persistence_id, max sequence_number`: deletes the snapshots of a persistence id at or below a sequence number. */
-  val deleteByPersistenceIdUpToMaxSequenceNr: String = s"$delete and $sequenceNumber <= ?"
+  val deleteByPersistenceIdUpToMaxSequenceNr: String = s"$delete and ${inTable(names.sequenceNumber)} <= ?"
 
   /** `persistence_id, max sequence_number, max created`: deletes the snapshots of a persistence id at or below a
     * sequence number and created at or before a timestamp.
     */
   val deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp: String =
-    s"$delete and $sequenceNumber <= ? and $created <= ?"
+    s"$delete and ${inTable(names.sequenceNumber)} <= ? and ${inTable(names.created)} <= ?"
 }
 
 object SnapshotQueries {

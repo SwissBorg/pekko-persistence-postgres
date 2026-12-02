@@ -40,19 +40,23 @@ class JournalStatementsTest extends AnyFlatSpec with Matchers {
 
   it should "mark events as deleted" in {
     statements().markAsDeletedSql shouldBe
-      """update "journal" set "deleted" = true where "persistence_id" = ? and "sequence_number" <= ? and "deleted" = false"""
+      // the WHERE columns qualified as 0.9.x (Slick) wrote them: the statement keeps its pganalyze fingerprint
+      """update "journal" set "deleted" = true where "journal"."persistence_id" = ? and "journal"."sequence_number" """ +
+      """<= ? and "journal"."deleted" = false"""
   }
 
   it should "mark events as deleted and delete those below the highest one marked, in one round trip" in {
     statements().hardDeleteSql shouldBe
-      """update "journal" set "deleted" = true where "persistence_id" = ? and "sequence_number" <= ? and "deleted" = false;""" +
+      """update "journal" set "deleted" = true where "journal"."persistence_id" = ? and "journal"."sequence_number" """ +
+      """<= ? and "journal"."deleted" = false;""" +
       "\n" + """delete from "journal" where "persistence_id" = ? and "sequence_number" < """ +
       """(select max("sequence_number") from "journal" where "persistence_id" = ? and "deleted" = true)"""
   }
 
   it should "replace the payload and metadata of an event" in {
     statements().updateSql shouldBe
-      """update "journal" set "message" = ?, "metadata" = ? where "persistence_id" = ? and "sequence_number" = ?"""
+      """update "journal" set "message" = ?, "metadata" = ? where "journal"."persistence_id" = ? and """ +
+      """"journal"."sequence_number" = ?"""
   }
 
   it should "use the configured schemas, tables and columns" in {

@@ -66,8 +66,10 @@ class ReadJournalQueries(journalTableCfg: JournalTableConfiguration, includeDele
     * a tag in an ordering window, by ordering. Not limited: the read journal bounds the window instead.
     */
   val eventsByTag: String =
-    s"select $rowColumns from $table where $notDeletedAnd${quote(names.tags)} @> ? and $ordering > ? and " +
-      s"$ordering <= ? order by $ordering"
+    // The ordering window in parentheses, as 0.9.x (Slick) wrote it: Postgres keeps it as a node of its own in the
+    // parse tree, so the statement keeps its fingerprint in pg_stat_statements and pganalyze
+    s"select $rowColumns from $table where $notDeletedAnd${quote(names.tags)} @> ? and ($ordering > ? and " +
+      s"$ordering <= ?) order by $ordering"
 
   /** `after ordering (exclusive), limit`: the next orderings of the journal, logically deleted events included (for
     * the [[org.apache.pekko.persistence.postgres.query.JournalSequenceActor JournalSequenceActor]]).

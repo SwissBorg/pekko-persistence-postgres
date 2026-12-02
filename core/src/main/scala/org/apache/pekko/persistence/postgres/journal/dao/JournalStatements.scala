@@ -37,6 +37,9 @@ final class JournalStatements(
   private val columns = journalTableCfg.columnNames
   private val metadataColumns = metadataTableCfg.columnNames
   private val journal = qualified(journalTableCfg.schemaName, journalTableCfg.tableName)
+  // A column qualified with the journal table's name, as 0.9.x (Slick) wrote the WHERE clauses of its updates: the
+  // same parse tree, so the same fingerprint in pg_stat_statements and pganalyze as before
+  private def inJournal(column: String): String = s"${quote(journalTableCfg.tableName)}.${quote(column)}"
   private val metadata = qualified(metadataTableCfg.schemaName, metadataTableCfg.tableName)
   private val persistenceId = quote(columns.persistenceId)
   private val sequenceNumber = quote(columns.sequenceNumber)
@@ -104,7 +107,8 @@ final class JournalStatements(
     * (logical deletion).
     */
   val markAsDeletedSql: String =
-    s"update $journal set $deleted = true where $persistenceId = ? and $sequenceNumber <= ? and $deleted = false"
+    s"update $journal set $deleted = true where ${inJournal(columns.persistenceId)} = ? and " +
+      s"${inJournal(columns.sequenceNumber)} <= ? and ${inJournal(columns.deleted)} = false"
 
   /** `persistence_id, to sequence number, persistence_id, persistence_id`: hard deletion. Marks the events up to a
     * sequence number as deleted, then deletes every event below the highest one marked, which is kept so that the
@@ -122,7 +126,7 @@ final class JournalStatements(
     */
   val updateSql: String =
     s"update $journal set ${quote(columns.message)} = ?, ${quote(columns.metadata)} = ? " +
-      s"where $persistenceId = ? and $sequenceNumber = ?"
+      s"where ${inJournal(columns.persistenceId)} = ? and ${inJournal(columns.sequenceNumber)} = ?"
 
   private val highestSql = if (useJournalMetadata) highestSequenceNrFromMetadataSql else highestSequenceNrSql
   private val foreachMessageSql = if (minOrderingFromMetadata) messagesMinOrderingBoundedSql else messagesSql

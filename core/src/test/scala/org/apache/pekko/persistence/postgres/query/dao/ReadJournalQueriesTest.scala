@@ -43,7 +43,8 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
 
   it should "create SQL query for eventsByTag" in {
     queries().eventsByTag shouldBe
-      s"""select $rowColumns from "journal" where "tags" @> ? and "ordering" > ? and "ordering" <= ? order by "ordering""""
+      // the ordering window in parentheses, as 0.9.x (Slick) wrote it: the statement keeps its pganalyze fingerprint
+      s"""select $rowColumns from "journal" where "tags" @> ? and ("ordering" > ? and "ordering" <= ?) order by "ordering""""
   }
 
   it should "create SQL query for journalSequenceQuery" in {
@@ -64,7 +65,7 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
     q.messagesMinOrderingBoundedQuery shouldBe
       s"""select $rowColumns from "journal" where "deleted" = false and "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? order by "sequence_number" limit ?"""
     q.eventsByTag shouldBe
-      s"""select $rowColumns from "journal" where "deleted" = false and "tags" @> ? and "ordering" > ? and "ordering" <= ? order by "ordering""""
+      s"""select $rowColumns from "journal" where "deleted" = false and "tags" @> ? and ("ordering" > ? and "ordering" <= ?) order by "ordering""""
     // The journal sequence covers every row
     q.orderingByOrdering shouldBe
       """select "ordering" from "journal" where "ordering" > ? order by "ordering" limit ?"""
@@ -93,7 +94,7 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
     q.messagesMinOrderingBoundedQuery shouldBe
       s"""select $columns from "my_schema"."my_journal" where "pid" = ? and "seq_nr" >= ? and "seq_nr" <= ? and "ord" >= ? order by "seq_nr" limit ?"""
     q.eventsByTag shouldBe
-      s"""select $columns from "my_schema"."my_journal" where "my_tags" @> ? and "ord" > ? and "ord" <= ? order by "ord""""
+      s"""select $columns from "my_schema"."my_journal" where "my_tags" @> ? and ("ord" > ? and "ord" <= ?) order by "ord""""
     q.orderingByOrdering shouldBe
       """select "ord" from "my_schema"."my_journal" where "ord" > ? order by "ord" limit ?"""
     q.maxOrdering shouldBe """select max("ord") from "my_schema"."my_journal""""

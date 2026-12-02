@@ -36,27 +36,29 @@ class SnapshotQueriesTest extends TablesTestSpec {
   }
 
   it should "create SQL query for deleteAllByPersistenceId" in {
-    queries.deleteAllByPersistenceId shouldBe """delete from "snapshot" where "persistence_id" = ?"""
+    // the WHERE columns qualified as 0.9.x (Slick) wrote them: the deletes keep their pganalyze fingerprints
+    queries.deleteAllByPersistenceId shouldBe """delete from "snapshot" where "snapshot"."persistence_id" = ?"""
   }
 
   it should "create SQL query for deleteByPersistenceIdAndSequenceNr" in {
     queries.deleteByPersistenceIdAndSequenceNr shouldBe
-      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" = ?"""
+      """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."sequence_number" = ?"""
   }
 
   it should "create SQL query for deleteByPersistenceIdUpToMaxTimestamp" in {
     queries.deleteByPersistenceIdUpToMaxTimestamp shouldBe
-      """delete from "snapshot" where "persistence_id" = ? and "created" <= ?"""
+      """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."created" <= ?"""
   }
 
   it should "create SQL query for deleteByPersistenceIdUpToMaxSequenceNr" in {
     queries.deleteByPersistenceIdUpToMaxSequenceNr shouldBe
-      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" <= ?"""
+      """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."sequence_number" <= ?"""
   }
 
   it should "create SQL query for deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp" in {
     queries.deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp shouldBe
-      """delete from "snapshot" where "persistence_id" = ? and "sequence_number" <= ? and "created" <= ?"""
+      """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."sequence_number" <= ? and """ +
+        """"snapshot"."created" <= ?"""
   }
 
   it should "use the table and column names of the snapshot store configuration" in {
@@ -88,6 +90,7 @@ class SnapshotQueriesTest extends TablesTestSpec {
     val custom = new SnapshotQueries(
       new SnapshotConfig(ConfigFactory.parseString("tables.snapshot.tableName = \"snap\\\"shot\"")).snapshotTableConfiguration
     )
-    custom.deleteAllByPersistenceId shouldBe "delete from \"snap\"\"shot\" where \"persistence_id\" = ?"
+    custom.deleteAllByPersistenceId shouldBe
+      "delete from \"snap\"\"shot\" where \"snap\"\"shot\".\"persistence_id\" = ?"
   }
 }
