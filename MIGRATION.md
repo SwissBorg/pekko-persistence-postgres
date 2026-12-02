@@ -195,11 +195,6 @@ What to check:
   (0.9.x failed the whole batch).
 - Tags: a tag used for the first time is resolved with one `INSERT ... ON CONFLICT` statement (PostgreSQL 9.5 or
   later).
-- Read journal: a live `eventsByTag` query that caught up with the highest ordering known to the journal sequence actor
-  now waits for that actor instead of polling every `refresh-interval`, and queries again as soon as the actor finds
-  newer events. While such queries wait, the actor looks for new orderings every `refresh-interval` (one query for all
-  of them) on top of its own queries every `query-delay`. `currentEventsByTag` reads the highest ordering when its
-  `Source` is materialized rather than when it is created.
 - Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
   layout each take one statement where 0.9.x ran two lookups.
 

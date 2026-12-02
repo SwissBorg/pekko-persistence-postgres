@@ -11,11 +11,7 @@ import org.apache.pekko.pattern.ask
 import org.apache.pekko.persistence.postgres.{JournalRow, SharedActorSystemTestSpec}
 import org.apache.pekko.persistence.postgres.config.JournalSequenceRetrievalConfig
 import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase, TestDataSources}
-import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{
-  AwaitMaxOrderingId,
-  GetMaxOrderingId,
-  MaxOrderingId
-}
+import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{GetMaxOrderingId, MaxOrderingId}
 import org.apache.pekko.persistence.postgres.query.dao.{
   FlatReadJournalDao,
   PartitionedReadJournalDao,
@@ -121,25 +117,6 @@ abstract class JournalSequenceActorTest(val schemaType: SchemaType) extends Quer
           val currentMax = actor.ask(GetMaxOrderingId).mapTo[MaxOrderingId].futureValue.maxOrdering
           currentMax shouldBe highestValue
         }
-      }
-    }
-  }
-
-  it should "answer a wait for a higher max ordering id as soon as it finds one" in {
-    withActorSystem { implicit system: ActorSystem =>
-      insertRows((1 to 10).iterator.map { id =>
-        JournalRow(id, deleted = false, "id", id, Array(0.toByte), Nil, emptyJson)
-      })
-      withJournalSequenceActor(maxTries = 100) { actor =>
-        eventually {
-          actor.ask(GetMaxOrderingId).mapTo[MaxOrderingId].futureValue shouldBe MaxOrderingId(10)
-        }
-        val probe = TestProbe()
-        actor.tell(AwaitMaxOrderingId(10, 1.minute), probe.ref)
-        probe.expectNoMessage(100.millis)
-        insertRows(Iterator(JournalRow(11, deleted = false, "id", 11, Array(0.toByte), Nil, emptyJson)))
-        // The actor queries every second (query-delay): the answer comes with the first query that finds row 11
-        probe.expectMsg(5.seconds, MaxOrderingId(11))
       }
     }
   }
@@ -271,89 +248,6 @@ class MockDaoJournalSequenceActorTest extends SharedActorSystemTestSpec {
       // Reply to prevent a dead letter warning on the timeout
       daoProbe.reply(Seq.empty)
       daoProbe.expectNoMessage(almostImmediately)
-    }
-  }
-
-  it should "answer a wait for a higher max ordering id when it finds one, or after the maximum wait" in {
-    val batchSize = 100
-    val maxTries = 5
-    val queryDelay = 200.millis
-
-    withTestProbeJournalSequenceActor(batchSize, maxTries, queryDelay) { (daoProbe, actor) =>
-      daoProbe.expectMsg(100.millis, TestProbeReadJournalDao.JournalSequence(0, batchSize))
-      daoProbe.reply(1L to 40L)
-      eventually(fetchMaxOrderingId(actor).futureValue shouldBe 40)
-
-      withClue("a wait for a max ordering id below the current one is answered at once") {
-        val probe = TestProbe()
-        actor.tell(AwaitMaxOrderingId(39, 10.seconds), probe.ref)
-        probe.expectMsg(100.millis, MaxOrderingId(40))
-      }
-
-      withClue("a wait for a max ordering id above the current one is answered when the actor finds one") {
-        val probe = TestProbe()
-        actor.tell(AwaitMaxOrderingId(40, 10.seconds), probe.ref)
-        probe.expectNoMessage(50.millis)
-        daoProbe.expectMsg(queryDelay + 100.millis, TestProbeReadJournalDao.JournalSequence(40, batchSize))
-        daoProbe.reply(41L to 45L)
-        probe.expectMsg(100.millis, MaxOrderingId(45))
-      }
-
-      withClue("a wait is answered with the current max ordering id after its maximum wait") {
-        val probe = TestProbe()
-        actor.tell(AwaitMaxOrderingId(45, 150.millis), probe.ref)
-        probe.expectNoMessage(100.millis)
-        probe.expectMsg(200.millis, MaxOrderingId(45))
-      }
-
-      // Reply to prevent a dead letter warning on the timeout
-      daoProbe.expectMsg(queryDelay + 100.millis, TestProbeReadJournalDao.JournalSequence(45, batchSize))
-      daoProbe.reply(Seq.empty)
-    }
-  }
-
-  it should "look for new orderings every poll interval while queries wait, past contiguous orderings only" in {
-    withTestProbeJournalSequenceActor(batchSize = 100, maxTries = 5, queryDelay = 1.minute) { (daoProbe, actor) =>
-      daoProbe.expectMsg(100.millis, TestProbeReadJournalDao.JournalSequence(0, 100))
-      daoProbe.reply(1L to 10L)
-      eventually(fetchMaxOrderingId(actor).futureValue shouldBe 10)
-
-      // The shortest poll interval of the waiters sets the period of the discovery queries
-      val waiter = TestProbe()
-      actor.tell(AwaitMaxOrderingId(10, 10.seconds), waiter.ref)
-      val fastWaiter = TestProbe()
-      actor.tell(AwaitMaxOrderingId(10, 200.millis), fastWaiter.ref)
-
-      withClue("an ordering is missing after the max: the discovery query does not move it") {
-        daoProbe.expectMsg(400.millis, TestProbeReadJournalDao.JournalSequence(10, 100))
-        daoProbe.reply(12L to 15L)
-        waiter.expectNoMessage(100.millis)
-        // Answered after its poll interval, with the unchanged max
-        fastWaiter.expectMsg(400.millis, MaxOrderingId(10))
-      }
-
-      withClue("the orderings that follow the max without a gap move it, and the waiters get it at once") {
-        daoProbe.expectMsg(400.millis, TestProbeReadJournalDao.JournalSequence(10, 100))
-        daoProbe.reply(11L to 15L)
-        waiter.expectMsg(200.millis, MaxOrderingId(15))
-      }
-
-      withClue("the discovery queries stop when nobody waits") {
-        daoProbe.expectNoMessage(600.millis)
-      }
-    }
-  }
-
-  it should "answer the pending waits when it stops" in {
-    withTestProbeJournalSequenceActor(batchSize = 100, maxTries = 5, queryDelay = 1.minute) { (daoProbe, actor) =>
-      daoProbe.expectMsg(100.millis, TestProbeReadJournalDao.JournalSequence(0, 100))
-      daoProbe.reply(1L to 10L)
-      eventually(fetchMaxOrderingId(actor).futureValue shouldBe 10)
-      val probe = TestProbe()
-      actor.tell(AwaitMaxOrderingId(10, 1.minute), probe.ref)
-      probe.expectNoMessage(50.millis)
-      system.stop(actor)
-      probe.expectMsg(1.second, MaxOrderingId(10))
     }
   }
 

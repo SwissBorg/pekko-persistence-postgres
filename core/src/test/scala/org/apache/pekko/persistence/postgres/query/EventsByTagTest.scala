@@ -422,26 +422,6 @@ abstract class EventsByTagTest(val schemaType: SchemaType)
     }
   }
 
-  it should "deliver new events as soon as the journal sequence actor finds them, not a refresh interval later" in {
-    val slowRefresh =
-      config.withValue("postgres-read-journal.refresh-interval", ConfigValueFactory.fromAnyRef("1 minute"))
-    withActorSystem(slowRefresh) { implicit system =>
-      val journalOps = new ScalaPostgresReadJournalOperations(system)
-      withTestActors(replyToMessages = true) { (actor1, _, _) =>
-        journalOps.withEventsByTag(30.seconds)("live", NoOffset) { tp =>
-          tp.request(Int.MaxValue)
-          tp.expectNoMessage(NoMsgTime)
-          // The journal sequence actor queries every second (query-delay): far less than the refresh interval
-          (actor1 ? withTags(1, "live")).futureValue
-          tp.expectNext(5.seconds, new EventEnvelope(Sequence(1), "my-1", 1, 1, 0L, None))
-          (actor1 ? withTags(2, "live")).futureValue
-          tp.expectNext(5.seconds, new EventEnvelope(Sequence(2), "my-1", 2, 2, 0L, None))
-          tp.cancel()
-        }
-      }
-    }
-  }
-
   def timeoutMultiplier: Int = 1
 
   it should "show the configured performance characteristics" in withActorSystem { implicit system =>
@@ -469,9 +449,8 @@ abstract class EventsByTagTest(val schemaType: SchemaType)
 
         // Send a small batch of 3 * 5 messages
         sendMessagesWithTag(tag1, 5)
-        // A query that caught up waits for the journal sequence actor to find newer events (it queries every
-        // query-delay), at most `refreshInterval`, so there is a small delay before this query gives a result
-        tp.within(max = 2.seconds * timeoutMultiplier) {
+        // Since queries are executed `refreshInterval`, there must be a small delay before this query gives a result
+        tp.within(min = refreshInterval / 2, max = 2.seconds * timeoutMultiplier) {
           tp.expectNextN(15)
         }
         tp.expectNoMessage(NoMsgTime)
@@ -479,7 +458,7 @@ abstract class EventsByTagTest(val schemaType: SchemaType)
         // another large batch should be retrieved fast
         // send a second batch of 3 * 100
         sendMessagesWithTag(tag1, 100)
-        tp.within(max = 10.seconds * timeoutMultiplier) {
+        tp.within(min = refreshInterval / 2, max = 10.seconds * timeoutMultiplier) {
           tp.request(Int.MaxValue)
           tp.expectNextN(300)
         }
