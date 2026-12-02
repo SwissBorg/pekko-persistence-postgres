@@ -208,6 +208,11 @@ What to check:
   and Java APIs of a read journal together, and 0.9.x built a second read journal for the Java one, with a database
   of its own (a second pool with the same name) and a second journal sequence actor polling the journal. A provider
   that refuses two pools of one name, or counts the connections of each, now sees one.
+- Read journal: a live `eventsByTag` query that caught up with the highest ordering known to the journal sequence actor
+  now waits for that actor instead of polling every `refresh-interval`, and queries again as soon as the actor finds
+  newer events. While such queries wait, the actor looks for new orderings every `refresh-interval` (one query for all
+  of them) on top of its own queries every `query-delay`. `currentEventsByTag` reads the highest ordering when its
+  `Source` is materialized rather than when it is created.
 - Journal metadata (`use-journal-metadata`): the highest sequence number of the flat layouts takes one statement
   where 0.9.x ran two lookups. The partitioned layout reads it from the journal metadata row alone, and from the
   journal only for a persistence id without a row, as 0.9.x did: one statement that does both would lock every

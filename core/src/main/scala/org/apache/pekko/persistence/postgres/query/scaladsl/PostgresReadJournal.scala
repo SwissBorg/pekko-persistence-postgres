@@ -13,7 +13,11 @@ import org.apache.pekko.persistence.{Persistence, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
 import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.journal.dao.FlowControl
-import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{GetMaxOrderingId, MaxOrderingId}
+import org.apache.pekko.persistence.postgres.query.JournalSequenceActor.{
+  AwaitMaxOrderingId,
+  GetMaxOrderingId,
+  MaxOrderingId
+}
 import org.apache.pekko.persistence.postgres.query.dao.ReadJournalDao
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao, TagIdResolver}
 import org.apache.pekko.persistence.postgres.util.PluginClasses
@@ -202,7 +206,10 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
     import FlowControl.*
     import org.apache.pekko.pattern.ask
     val batchSize = readJournalConfig.maxBufferSize
-    val askTimeout = Timeout(readJournalConfig.journalSequenceRetrievalConfiguration.askTimeout)
+    val refreshInterval = readJournalConfig.refreshInterval
+    val askTimeout = readJournalConfig.journalSequenceRetrievalConfiguration.askTimeout
+    // An AwaitMaxOrderingId is answered after refreshInterval at the latest
+    val awaitTimeout = Timeout(refreshInterval + askTimeout)
 
     Source
       .unfoldAsync[(Long, FlowControl), Seq[(PersistentRepr, Long)]]((math.max(0L, offset), Continue)) {
@@ -266,17 +273,20 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
             }(ExecutionContext.parasitic)
           }
 
-          def queryNextBatch() =
-            journalSequenceActor
-              .ask(GetMaxOrderingId)(askTimeout)
-              .mapTo[MaxOrderingId]
-              .flatMap(retrieveNextBatch)(ExecutionContext.parasitic)
-
           control match {
-            case Stop            => Future.successful(None)
-            case Continue        => queryNextBatch()
+            case Stop     => Future.successful(None)
+            case Continue =>
+              journalSequenceActor
+                .ask(GetMaxOrderingId)(Timeout(askTimeout))
+                .mapTo[MaxOrderingId]
+                .flatMap(retrieveNextBatch)(ExecutionContext.parasitic)
             case ContinueDelayed =>
-              org.apache.pekko.pattern.after(readJournalConfig.refreshInterval, system.scheduler)(queryNextBatch())
+              // Every event up to the max ordering id was queried: wait for the journal sequence actor to find a higher
+              // one, at most refreshInterval
+              journalSequenceActor
+                .ask(AwaitMaxOrderingId(from, refreshInterval))(awaitTimeout)
+                .mapTo[MaxOrderingId]
+                .flatMap(retrieveNextBatch)(ExecutionContext.parasitic)
           }
       }
       .mapConcat { batch =>
@@ -289,13 +299,13 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
 
   def currentEventsByTag(tag: String, offset: Long): Source[EventEnvelope, NotUsed] = {
     Source
-      .futureSource(
+      .lazyFutureSource { () =>
         readJournalDao
           .maxJournalSequence()
           .map { maxOrderingInDb =>
             eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
           }(ExecutionContext.parasitic)
-      )
+      }
       .mapMaterializedValue(_ => NotUsed)
   }
 
