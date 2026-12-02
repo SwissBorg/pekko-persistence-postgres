@@ -120,14 +120,14 @@ class DatabaseSettingsSpec extends SimpleSpec {
         |slick.db {
         |  url = "jdbc:postgresql://localhost:1/none"
         |  minConnections = 0
-        |  exceptionOverrideClassName = "software.amazon.jdbc.util.HikariCPSQLException"
+        |  exceptionOverrideClassName = "org.apache.pekko.persistence.postgres.db.TestExceptionOverride"
         |  isolateInternalQueries = true
         |  allowPoolSuspension = true
         |  queueSize = 500
         |}
         |db.writer-network-timeout = 3s
         |""".stripMargin))
-    settings.exceptionOverrideClassName shouldBe Some("software.amazon.jdbc.util.HikariCPSQLException")
+    settings.exceptionOverrideClassName shouldBe Some(classOf[TestExceptionOverride].getName)
     settings.isolateInternalQueries shouldBe Some(true)
     settings.allowPoolSuspension shouldBe Some(true)
     settings.readerQueueSize shouldBe 500
@@ -135,7 +135,7 @@ class DatabaseSettingsSpec extends SimpleSpec {
     DatabaseSettings(ConfigFactory.parseString("db.writer-network-timeout = 0")).writerNetworkTimeout shouldBe None
     val hikari = PostgresDatabase.createHikariDataSource(settings)
     try {
-      hikari.getExceptionOverrideClassName shouldBe "software.amazon.jdbc.util.HikariCPSQLException"
+      hikari.getExceptionOverrideClassName shouldBe classOf[TestExceptionOverride].getName
       hikari.isIsolateInternalQueries shouldBe true
       hikari.isAllowPoolSuspension shouldBe true
     } finally hikari.close()
@@ -401,3 +401,8 @@ class DatabaseSettingsSpec extends SimpleSpec {
     }
   }
 }
+
+/** An exception override for the pool, standing in for the AWS JDBC wrapper's (which a pool sets through its
+  * `exceptionOverrideClassName`): the wrapper is not a dependency of the plugin.
+  */
+class TestExceptionOverride extends com.zaxxer.hikari.SQLExceptionOverride
