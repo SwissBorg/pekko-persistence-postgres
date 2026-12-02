@@ -7,7 +7,7 @@ package org.apache.pekko.persistence.postgres
 package journal.dao
 
 import io.circe.{Decoder, Encoder}
-import org.apache.pekko.persistence.{AtomicWrite, PersistentImpl, PersistentRepr}
+import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
 import org.apache.pekko.persistence.postgres.journal.dao.ByteArrayJournalSerializer.Metadata
 import org.apache.pekko.persistence.postgres.serialization.FlowPersistentReprSerializer
@@ -108,19 +108,19 @@ class ByteArrayJournalSerializer(serialization: Serialization, tagConverter: Tag
       metadata: Metadata
   ): Try[PersistentRepr] =
     serialization.deserialize(message, metadata.serId, metadata.serManifest.getOrElse("")).map { e =>
-      PersistentImpl(
+      // Through PersistentRepr's public factory, as 0.9.x did: PersistentImpl is internal to Pekko, which this plugin
+      // only declares as a provided dependency, so its constructor could change under the plugin in a later release
+      PersistentRepr(
         e,
         sequenceNr,
         persistenceId,
         metadata.eventManifest.getOrElse(""),
         // not used, marked as deprecated (https://github.com/akka/akka/issues/27278)
         deleted = false,
-        // not used, marked as deprecated (https://github.com/akka/akka/issues/27278
+        // not used, marked as deprecated (https://github.com/akka/akka/issues/27278)
         sender = null,
-        metadata.writerUuid,
-        metadata.timestamp,
-        None
-      )
+        metadata.writerUuid
+      ).withTimestamp(metadata.timestamp)
     }
 }
 
