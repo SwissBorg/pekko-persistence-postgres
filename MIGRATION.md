@@ -135,10 +135,11 @@ action. The plugin now owns its threads, which borrow a connection for each batc
 `db.pin-connections = on`, each keep one connection of the pool while the connection is healthy:
 
 - **Writer lanes** (`db.writer-lanes`): each persistence id writes on one lane, chosen by the hash of the persistence
-  id, so the writes of a persistent actor are inserted in order (0.9.x could run up to `parallelism` batches of the
-  same persistence id at once). A lane inserts every write queued on it in one multi-row INSERT in auto-commit mode: one
-  round trip, no transaction. A failed INSERT fails every write of its batch (it is never retried, its outcome being
-  unknown), and the lane replaces its connection.
+  id, so the writes of a persistence id are inserted in order. (Pekko keeps one write in flight per persistent actor,
+  so this only changes anything when two live actors share a persistence id, which 0.9.x could write in parallel.) A
+  lane inserts every write queued on it in one multi-row INSERT in auto-commit mode: one round trip, no transaction. A
+  failed INSERT fails every write of its batch (it is never retried, its outcome being unknown); the lane replaces its
+  connection only after a connection failure, not after a statement that failed on its own (a unique violation, say).
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
   read journal's queries. Started on demand. Replayed events and read journal rows are deserialized on the reader
   thread that read them, and a replay's event adapters run there too (0.9.x deserialized on the stream's dispatcher).
@@ -180,10 +181,18 @@ What to check:
 
 - Partitioned layout (`PartitionedJournalDao`): a write is one round trip (`nextval` inside the INSERT, with
   `RETURNING`), where 0.9.x took three. Partitions, each with its unique index, are created ahead of need after a write
-  instead of on demand. An INSERT failing with SQLSTATE 23514 (no partition for the row) creates the partitions from
-  `pg_sequence_last_value` (PostgreSQL 10 or later, needs USAGE on the sequence) and is retried once; that case, which
-  only happens when other journals pushed the sequence past the partitions created ahead, leaves a gap in `ordering`.
+  instead of on demand: once the writes come within half a partition of the end of the known partitions (at least two
+  batches of every lane), so empty partitions exist much earlier than with 0.9.x; check anything that lists or counts
+  the journal's partitions. The partition DDL is sent as one multi-statement text, and one statement at a time when
+  that fails. The first write of each process reads `pg_sequence_last_value` (PostgreSQL 10 or later, needs USAGE on
+  the sequence) to know where the partitions end. An INSERT failing with SQLSTATE 23514 (no partition for the row)
+  creates the partitions from it and is retried once; that case, which only happens when other journals pushed the
+  sequence past the partitions created ahead, leaves a gap in `ordering`.
 - Nested partitions layout: missing partitions are created on the writer lane's own connection, all in one round trip.
+  The persistence id, which the DDL takes as a partition bound and cannot take as a parameter, is written as an
+  escaped literal: 0.9.x wrote it as is, so a quote in a persistence id broke the DDL or ran SQL of its choosing. A
+  persistence id whose partitions cannot be created fails alone; the other persistence ids of the batch are written
+  (0.9.x failed the whole batch).
 - Tags: a tag used for the first time is resolved with one `INSERT ... ON CONFLICT` statement (PostgreSQL 9.5 or
   later).
 - Read journal: a live `eventsByTag` query that caught up with the highest ordering known to the journal sequence actor
@@ -193,6 +202,35 @@ What to check:
   `Source` is materialized rather than when it is created.
 - Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
   layout each take one statement where 0.9.x ran two lookups.
+
+### Statements in pganalyze and pg_stat_statements
+
+pganalyze groups statements by their fingerprint (the parse tree, constants and parameters left out). Most of the
+plugin's statements keep the fingerprint they had with Slick, so their series continue across the upgrade:
+
+- the journal INSERT of the plain and nested partitions layouts (one row or several: a multi-row INSERT has the
+  fingerprint of the single-row one), the highest sequence number without journal metadata, the journal's in-place
+  update and logical delete;
+- the read journal's queries: persistence ids, events by persistence id (with and without the `ordering` bound),
+  events by tag, the next orderings and the highest ordering, the journal metadata's orderings;
+- the snapshot upsert, selects and deletes, and the tag id lookup.
+
+Some change by design, to save round trips, and start new series:
+
+- a replay reads 3 columns instead of 7 (with or without the `min_ordering` bound of the partitioned layout, which is
+  now a subquery of the replay), and the highest sequence number with journal metadata is one `coalesce` statement;
+- the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads
+  `pg_sequence_last_value`;
+- the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement.
+
+Series that stop: `nextval ... generate_series` (the partitioned layout's orderings), the separate journal metadata
+lookup, the select of the highest event marked deleted, the tag `insert ... returning`, and the `BEGIN`/`COMMIT`
+around writes. The journal's events-by-persistence-id statement keeps its fingerprint but no longer runs for
+recoveries, which use the 3-column replay.
+
+The multi-row INSERT's text depends on its number of rows: `pg_stat_statements` keeps one entry per row count (check
+`pg_stat_statements.max` on a busy journal database), which pganalyze still groups, and its calls count batches rather
+than rows, so per-call figures are not comparable with 0.9.x. Annotate the upgrade in pganalyze.
 
 ## The database provider SPI
 
@@ -296,6 +334,8 @@ API changes for code extending the plugin's DAOs:
   `FlatJournalDao`, which writes on the lanes, is the simpler port), and one that overrode the old signature must move
   to the new one.
 - `FlatJournalDao.tagDao` is now typed `TagDao` (it was `SimpleTagDao`).
+- Added, with default implementations: `TagIdResolver.cachedIdsFor` and
+  `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached).
 - Added: `JournalDaoWithReplay` (`replayMessages`, `highestSequenceNrBeforeReplay`),
   `BaseByteArrayJournalDao.statements` (`JournalStatements`) and the protected `minOrderingFromMetadata` and
   `deserializeReplayed`, `ByteArrayJournalSerializer.deserializeReplayed`, `Metadata.fromText`. The classes the
