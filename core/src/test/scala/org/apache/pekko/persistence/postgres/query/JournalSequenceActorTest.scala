@@ -251,6 +251,38 @@ class MockDaoJournalSequenceActorTest extends SharedActorSystemTestSpec {
     }
   }
 
+  it should "assume a gap of more ids than an Int can count missing after the configured amount of maxTries" in {
+    val batchSize = 100
+    val maxTries = 2
+    val queryDelay = 150.millis
+    val slightlyMoreThanQueryDelay = queryDelay + 50.millis
+    val almostImmediately = 20.millis
+    // The ordering sequence jumped (moved forward by hand, say): about 5 billion ids are missing after 10
+    val afterJump = 5000000000L
+
+    withTestProbeJournalSequenceActor(batchSize, maxTries, queryDelay) { (daoProbe, actor) =>
+      daoProbe.expectMsg(almostImmediately, TestProbeReadJournalDao.JournalSequence(0, batchSize))
+      daoProbe.reply((1L to 10L) :+ afterJump)
+
+      for (i <- 1 to maxTries) withClue(s"should retry $maxTries times (attempt $i)") {
+        daoProbe.expectMsg(slightlyMoreThanQueryDelay, TestProbeReadJournalDao.JournalSequence(10, batchSize))
+        daoProbe.reply(Seq(afterJump))
+      }
+
+      withClue("The ids between 10 and the jump should be assumed missing, without the actor failing") {
+        daoProbe.expectMsg(
+          slightlyMoreThanQueryDelay,
+          TestProbeReadJournalDao.JournalSequence(afterJump, batchSize)
+        )
+        fetchMaxOrderingId(actor).futureValue shouldBe afterJump
+      }
+
+      // Reply to prevent a dead letter warning on the timeout
+      daoProbe.reply(Seq.empty)
+      daoProbe.expectNoMessage(almostImmediately)
+    }
+  }
+
   def withTestProbeJournalSequenceActor(batchSize: Int, maxTries: Int, queryDelay: FiniteDuration)(
       f: (TestProbe, ActorRef) => Unit
   )(implicit system: ActorSystem): Unit = {

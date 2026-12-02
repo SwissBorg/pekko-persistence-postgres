@@ -12,7 +12,6 @@ import org.apache.pekko.persistence.postgres.config.JournalSequenceRetrievalConf
 import org.apache.pekko.persistence.postgres.query.dao.ReadJournalDao
 import org.apache.pekko.stream.Materializer
 
-import scala.collection.immutable.NumericRange
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.FiniteDuration
 
@@ -35,13 +34,17 @@ object JournalSequenceActor {
 
   private type OrderingId = Long
 
-  /** Efficient representation of missing elements using NumericRanges. It can be seen as a collection of OrderingIds
+  /** Missing ordering ids from `from` (included) to `until` (excluded). Only the bounds: a NumericRange counts its ids
+    * as an Int, and fails on a gap of more than Int.MaxValue ids (left by a sequence moved forward, say).
     */
-  private case class MissingElements(elements: Seq[NumericRange[OrderingId]]) {
-    def addRange(from: OrderingId, until: OrderingId): MissingElements = {
-      val newRange = from.until(until)
-      MissingElements(elements :+ newRange)
-    }
+  private final case class MissingRange(from: OrderingId, until: OrderingId)
+
+  /** Efficient representation of missing elements using ranges. It can be seen as a collection of OrderingIds
+    */
+  private case class MissingElements(elements: Seq[MissingRange]) {
+    def addRange(from: OrderingId, until: OrderingId): MissingElements =
+      MissingElements(elements :+ MissingRange(from, until))
+
     /** Whether every id from `from` (included) to `until` (excluded) is missing; true when there is none. It walks the
       * ranges, not the ids: checking a gap of millions of ids one by one kept the actor busy for minutes.
       */
@@ -53,15 +56,15 @@ object JournalSequenceActor {
         val ranges = elements.iterator
         while (!advanced && ranges.hasNext) {
           val range = ranges.next()
-          if (range.nonEmpty && range.start <= next && next <= range.last) {
-            next = range.last + 1
+          if (range.from <= next && next < range.until) {
+            next = range.until
             advanced = true
           }
         }
       }
       next >= until
     }
-    def isEmpty: Boolean = elements.forall(_.isEmpty)
+    def isEmpty: Boolean = elements.forall(range => range.from >= range.until)
   }
   private object MissingElements {
     def empty: MissingElements = MissingElements(Vector.empty)
