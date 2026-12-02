@@ -11,6 +11,12 @@ import org.apache.pekko.persistence.query.{EventEnvelope, Offset}
 import org.apache.pekko.persistence.query.javadsl.*
 import org.apache.pekko.stream.javadsl.Source
 
+import java.util.Optional
+import java.util.concurrent.CompletionStage
+import scala.concurrent.ExecutionContext
+import scala.jdk.FutureConverters.*
+import scala.jdk.OptionConverters.*
+
 object PostgresReadJournal {
   final val Identifier = ScalaPostgresReadJournal.Identifier
 }
@@ -22,7 +28,8 @@ class PostgresReadJournal(journal: ScalaPostgresReadJournal)
     with CurrentEventsByPersistenceIdQuery
     with EventsByPersistenceIdQuery
     with CurrentEventsByTagQuery
-    with EventsByTagQuery {
+    with EventsByTagQuery
+    with CurrentLastSequenceNumberByPersistenceIdQuery {
 
   /** Same type of query as `persistenceIds` but the event stream is completed immediately when it reaches the end of
     * the "result set". Events that are stored after the query is completed are not included in the event stream.
@@ -107,4 +114,16 @@ class PostgresReadJournal(journal: ScalaPostgresReadJournal)
     */
   override def eventsByTag(tag: String, offset: Offset): Source[EventEnvelope, NotUsed] =
     journal.eventsByTag(tag, offset).asJava
+
+  /** The highest sequence number of a persistence id, as the journal knows it when a persistent actor recovers: from
+    * the journal metadata table first with `use-journal-metadata`, and including deleted events. Empty for a
+    * persistence id without events.
+    */
+  override def currentLastSequenceNumberByPersistenceId(
+      persistenceId: String
+  ): CompletionStage[Optional[java.lang.Long]] =
+    journal
+      .currentLastSequenceNumberByPersistenceId(persistenceId)
+      .map(_.map(java.lang.Long.valueOf).toJava)(ExecutionContext.parasitic)
+      .asJava
 }

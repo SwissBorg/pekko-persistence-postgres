@@ -11,7 +11,7 @@ import org.apache.pekko.actor.Scheduler
 import org.apache.pekko.persistence.PersistentRepr
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
 import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, ReaderPool, RowCodecs}
-import org.apache.pekko.persistence.postgres.journal.dao.FlowControl
+import org.apache.pekko.persistence.postgres.journal.dao.{FlowControl, JournalStatements}
 import org.apache.pekko.persistence.postgres.serialization.FlowPersistentReprSerializer
 import org.apache.pekko.persistence.postgres.tag.TagIdResolver
 import org.apache.pekko.stream.Materializer
@@ -41,6 +41,15 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   implicit val mat: Materializer
 
   private lazy val readers: ReaderPool = database.readers
+
+  // For the highest sequence number of a persistence id: the journal's own statements, so the same texts (and pganalyze
+  // series) as its recoveries
+  private lazy val journalStatements = new JournalStatements(
+    readJournalConfig.journalTableConfiguration,
+    readJournalConfig.journalMetadataTableConfiguration,
+    readJournalConfig.useJournalMetadata,
+    minOrderingFromMetadata = false
+  )
 
   override def allPersistenceIdsSource(max: Long): Source[String, NotUsed] =
     Source
@@ -205,6 +214,13 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
         ps.setLong(1, offset)
         ps.setLong(2, limit)
       }(_.getLong(1))
+    }
+
+  override def lastSequenceNumber(persistenceId: String): Future[Option[Long]] =
+    readers.run { connection =>
+      // Sequence numbers start at 1: 0 means the journal knows no event of the persistence id
+      val highest = journalStatements.highestSequenceNr(connection, persistenceId)
+      if (highest > 0L) Some(highest) else None
     }
 
   override def maxJournalSequence(): Future[Long] =

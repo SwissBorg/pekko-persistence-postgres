@@ -119,3 +119,11 @@ val willNotCompleteTheStream: Source[EventEnvelope, NotUsed] = readJournal.event
 
 val willCompleteTheStream: Source[EventEnvelope, NotUsed] = readJournal.currentEventsByTag("apple", 0L)
 ```
+
+### CurrentLastSequenceNumberByPersistenceIdQuery
+
+`currentLastSequenceNumberByPersistenceId` returns the highest sequence number of a persistence id, or `None` (an empty `Optional` in the Java API) when the journal has no event for it. It is the sequence number a persistent actor with that id would recover to: with `use-journal-metadata` on the read journal it comes from the journal metadata table first, and deleted events count.
+
+```scala
+val lastSequenceNumber: Future[Option[Long]] = readJournal.currentLastSequenceNumberByPersistenceId("apple-1")
+```

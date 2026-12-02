@@ -40,7 +40,8 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
     with CurrentEventsByPersistenceIdQuery
     with EventsByPersistenceIdQuery
     with CurrentEventsByTagQuery
-    with EventsByTagQuery {
+    with EventsByTagQuery
+    with CurrentLastSequenceNumberByPersistenceIdQuery {
 
   private val log = LoggerFactory.getLogger(this.getClass)
 
@@ -319,4 +320,11 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
 
   def eventsByTag(tag: String, offset: Long): Source[EventEnvelope, NotUsed] =
     eventsByTag(tag, offset, terminateAfterOffset = None)
+
+  /** The highest sequence number of a persistence id, as the journal knows it when a persistent actor recovers: from
+    * the journal metadata table first with `use-journal-metadata`, and including deleted events. `None` for a
+    * persistence id without events.
+    */
+  override def currentLastSequenceNumberByPersistenceId(persistenceId: String): Future[Option[Long]] =
+    readJournalDao.lastSequenceNumber(persistenceId)
 }

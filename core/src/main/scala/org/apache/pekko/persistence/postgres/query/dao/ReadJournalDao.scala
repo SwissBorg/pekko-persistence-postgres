@@ -56,4 +56,15 @@ trait ReadJournalDao extends JournalDaoWithReadMessages {
     *   The value of the maximum (ordering) id in the journal
     */
   def maxJournalSequence(): Future[Long]
+
+  /** The highest sequence number of a persistence id, as the journal knows it when a persistent actor recovers: from
+    * the journal metadata table first with `use-journal-metadata`, and including deleted events. `None` for a
+    * persistence id without events. What `currentLastSequenceNumberByPersistenceId` returns.
+    *
+    * The default fails with an `UnsupportedOperationException`: a custom DAO implements it to serve that query.
+    */
+  def lastSequenceNumber(persistenceId: String): Future[Option[Long]] =
+    Future.failed(
+      new UnsupportedOperationException(s"${getClass.getName} does not implement ReadJournalDao.lastSequenceNumber")
+    )
 }

@@ -351,7 +351,9 @@ API changes for code extending the plugin's DAOs:
   now `snapshot.dao.SnapshotRow`, and `SnapshotQueries` holds the SQL texts of its statements. `SnapshotDao` gains
   `snapshotForCriteria` and `deleteByCriteria`, which the store calls for criteria with a lower bound. Their defaults
   ignore the lower bounds, as 0.9.x did: a custom DAO overrides them to honour them.
-- Read journal: `PostgresReadJournal.database` is new. `ReadJournalQueries` and `ReadJournalMetadataQueries` take the
+- Read journal: `PostgresReadJournal.database` is new. Both read journals (scaladsl and javadsl) implement Pekko's
+  `CurrentLastSequenceNumberByPersistenceIdQuery`, served by the new `ReadJournalDao.lastSequenceNumber` (a custom read
+  journal DAO that does not implement it fails that query). `ReadJournalQueries` and `ReadJournalMetadataQueries` take the
   table configurations instead of Slick tables and hold SQL texts. `ReadJournalDao` gains `eventsByTagBatch` and
   `journalSequenceBatch`, with default implementations. `BaseByteArrayReadJournalDao` no longer extends
   `BaseJournalDaoWithReadMessages`: it has its own `messagesWithBatch` and declares `ec` and `mat` itself.
