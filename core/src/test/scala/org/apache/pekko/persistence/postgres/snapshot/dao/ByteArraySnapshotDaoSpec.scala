@@ -3,7 +3,7 @@ package org.apache.pekko.persistence.postgres.snapshot.dao
 import com.typesafe.config.ConfigFactory
 import io.circe.parser.parse
 import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.persistence.SnapshotMetadata
+import org.apache.pekko.persistence.{SnapshotMetadata, SnapshotSelectionCriteria}
 import org.apache.pekko.persistence.postgres.SimpleSpec
 import org.apache.pekko.persistence.postgres.config.SnapshotConfig
 import org.apache.pekko.persistence.postgres.db.{PostgresDatabase, RecordingDataSource, TestDataSources}
@@ -93,6 +93,22 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
     dao.snapshotForMaxSequenceNrAndMaxTimestamp("p1", 1, 500).futureValue shouldBe None
   }
 
+  it should "load the most recent snapshot within all four bounds of the criteria" in {
+    (1L to 5L).foreach(n => save("p1", n, n * 1000))
+    save("p2", 3, 3000)
+    def loaded(criteria: SnapshotSelectionCriteria): Option[Long] =
+      dao.snapshotForCriteria("p1", criteria).futureValue.map(_._1.sequenceNr)
+    loaded(new SnapshotSelectionCriteria(maxSequenceNr = 4, minSequenceNr = 2)) shouldBe Some(4L)
+    loaded(new SnapshotSelectionCriteria(maxSequenceNr = 4, maxTimestamp = 3000, minSequenceNr = 2)) shouldBe Some(3L)
+    loaded(new SnapshotSelectionCriteria(maxSequenceNr = 4, minSequenceNr = 4)) shouldBe Some(4L)
+    withClue("a lower bound above the most recent snapshot below the upper bounds: none") {
+      loaded(new SnapshotSelectionCriteria(maxSequenceNr = 2, minSequenceNr = 3)) shouldBe None
+      loaded(new SnapshotSelectionCriteria(maxTimestamp = 2000, minTimestamp = 2500)) shouldBe None
+    }
+    loaded(new SnapshotSelectionCriteria(minTimestamp = 5000)) shouldBe Some(5L)
+    loaded(new SnapshotSelectionCriteria(minTimestamp = 5001)) shouldBe None
+  }
+
   it should "replace a snapshot saved again with the same sequence number" in {
     save("p1", 1, 1000, "first")
     save("p1", 1, 2000, "second")
@@ -132,6 +148,16 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
     dao.deleteAllSnapshots("p1").futureValue
     sequenceNumbers("p1") shouldBe Nil
     sequenceNumbers("p2") shouldBe List(2L)
+  }
+
+  it should "delete only the snapshots within all four bounds of the criteria" in {
+    (1L to 6L).foreach(n => save("p1", n, n * 1000))
+    save("p2", 3, 3000)
+    dao.deleteByCriteria("p1", SnapshotSelectionCriteria(maxSequenceNr = 4, minSequenceNr = 2)).futureValue
+    sequenceNumbers("p1") shouldBe List(1L, 5L, 6L)
+    dao.deleteByCriteria("p1", SnapshotSelectionCriteria(maxTimestamp = 5000, minTimestamp = 5000)).futureValue
+    sequenceNumbers("p1") shouldBe List(1L, 6L)
+    sequenceNumbers("p2") shouldBe List(3L)
   }
 
   it should "delete the snapshots up to a sequence number, a timestamp, or both" in {

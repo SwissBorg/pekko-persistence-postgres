@@ -5,7 +5,7 @@
 
 package org.apache.pekko.persistence.postgres.snapshot.dao
 
-import org.apache.pekko.persistence.SnapshotMetadata
+import org.apache.pekko.persistence.{SnapshotMetadata, SnapshotSelectionCriteria}
 import org.apache.pekko.persistence.postgres.config.SnapshotConfig
 import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, RowCodecs, Sql}
 import org.apache.pekko.serialization.Serialization
@@ -67,6 +67,12 @@ class ByteArraySnapshotDao(database: PostgresDatabase, snapshotConfig: SnapshotC
       ps.setLong(3, maxTimestamp)
     }
 
+  override def snapshotForCriteria(
+      persistenceId: String,
+      criteria: SnapshotSelectionCriteria
+  ): Future[Option[(SnapshotMetadata, Any)]] =
+    selectOne(queries.selectOneByCriteria)(setCriteria(_, persistenceId, criteria))
+
   override def save(snapshotMetadata: SnapshotMetadata, snapshot: Any): Future[Unit] =
     serializer.serialize(snapshotMetadata, snapshot) match {
       case Success(row)   => execute(queries.insertOrUpdate)(RowCodecs.setSnapshotRow(_, 1, row))
@@ -94,6 +100,17 @@ class ByteArraySnapshotDao(database: PostgresDatabase, snapshotConfig: SnapshotC
       setPersistenceIdAnd(ps, persistenceId, maxSequenceNr)
       ps.setLong(3, maxTimestamp)
     }
+
+  override def deleteByCriteria(persistenceId: String, criteria: SnapshotSelectionCriteria): Future[Unit] =
+    execute(queries.deleteByCriteria)(setCriteria(_, persistenceId, criteria))
+
+  // The parameters of the statements taking all four bounds of the criteria
+  private def setCriteria(ps: PreparedStatement, persistenceId: String, criteria: SnapshotSelectionCriteria): Unit = {
+    setPersistenceIdAnd(ps, persistenceId, criteria.maxSequenceNr)
+    ps.setLong(3, criteria.maxTimestamp)
+    ps.setLong(4, criteria.minSequenceNr)
+    ps.setLong(5, criteria.minTimestamp)
+  }
 
   // The parameters of the statements taking a persistence id, then a sequence number or a timestamp
   private def setPersistenceIdAnd(ps: PreparedStatement, persistenceId: String, value: Long): Unit = {

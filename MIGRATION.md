@@ -197,6 +197,9 @@ What to check:
   later).
 - Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
   layout each take one statement where 0.9.x ran two lookups.
+- Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
+  0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
+  below it. Criteria without a lower bound, the default, behave and run as before.
 
 ### Statements in pganalyze and pg_stat_statements
 
@@ -216,7 +219,9 @@ Some change by design, to save round trips, and start new series:
   now a subquery of the replay), and the highest sequence number with journal metadata is one `coalesce` statement;
 - the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads
   `pg_sequence_last_value`;
-- the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement.
+- the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement;
+- a snapshot load or delete whose criteria have a lower bound runs a statement with all four bounds (0.9.x ran the
+  statement of the upper bounds).
 
 Series that stop: `nextval ... generate_series` (the partitioned layout's orderings), the separate journal metadata
 lookup, the select of the highest event marked deleted, the tag `insert ... returning`, and the `BEGIN`/`COMMIT`
@@ -343,7 +348,9 @@ API changes for code extending the plugin's DAOs:
   `journal.dao` package: a custom DAO writes through the public `database.writerLanes` with its own `LaneJob` and
   `BatchWriter`, or extends `FlatJournalDao`.
 - Snapshot: `PostgresSnapshotStore.slickDb`/`db` replaced by `database`. `SnapshotTables` is removed; `SnapshotRow` is
-  now `snapshot.dao.SnapshotRow`, and `SnapshotQueries` holds the SQL texts of its statements.
+  now `snapshot.dao.SnapshotRow`, and `SnapshotQueries` holds the SQL texts of its statements. `SnapshotDao` gains
+  `snapshotForCriteria` and `deleteByCriteria`, which the store calls for criteria with a lower bound. Their defaults
+  ignore the lower bounds, as 0.9.x did: a custom DAO overrides them to honour them.
 - Read journal: `PostgresReadJournal.database` is new. `ReadJournalQueries` and `ReadJournalMetadataQueries` take the
   table configurations instead of Slick tables and hold SQL texts. `ReadJournalDao` gains `eventsByTagBatch` and
   `journalSequenceBatch`, with default implementations. `BaseByteArrayReadJournalDao` no longer extends

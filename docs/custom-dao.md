@@ -32,6 +32,8 @@ For example, implementing a Journal Log table that stores all persistenceId, seq
 
 You only have to implement two interfaces `org.apache.pekko.persistence.postgres.journal.dao.JournalDao` and/or `org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotDao`. 
 
+A `SnapshotDao` gets criteria with a lower bound (`minSequenceNr` or `minTimestamp`) through `snapshotForCriteria` and `deleteByCriteria`. Their defaults ignore the lower bounds and call the methods of the upper bounds: override them to honour all four bounds, as `ByteArraySnapshotDao` does.
+
 For example, take a look at the following two custom DAOs:
 
 ```scala

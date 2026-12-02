@@ -58,6 +58,8 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
       criteria: SnapshotSelectionCriteria
   ): Future[Option[SelectedSnapshot]] = {
     val result = criteria match {
+      case _ if hasLowerBound(criteria) =>
+        snapshotDao.snapshotForCriteria(persistenceId, criteria)
       case SnapshotSelectionCriteria(Long.MaxValue, Long.MaxValue, _, _) =>
         snapshotDao.latestSnapshot(persistenceId)
       case SnapshotSelectionCriteria(Long.MaxValue, maxTimestamp, _, _) =>
@@ -79,6 +81,8 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
     snapshotDao.delete(metadata.persistenceId, metadata.sequenceNr)
 
   override def deleteAsync(persistenceId: String, criteria: SnapshotSelectionCriteria): Future[Unit] = criteria match {
+    case _ if hasLowerBound(criteria) =>
+      snapshotDao.deleteByCriteria(persistenceId, criteria)
     case SnapshotSelectionCriteria(Long.MaxValue, Long.MaxValue, _, _) =>
       snapshotDao.deleteAllSnapshots(persistenceId)
     case SnapshotSelectionCriteria(Long.MaxValue, maxTimestamp, _, _) =>
@@ -88,6 +92,11 @@ class PostgresSnapshotStore(config: Config) extends SnapshotStore {
     case SnapshotSelectionCriteria(maxSequenceNr, maxTimestamp, _, _) =>
       snapshotDao.deleteUpToMaxSequenceNrAndMaxTimestamp(persistenceId, maxSequenceNr, maxTimestamp)
   }
+
+  // Criteria with a lower bound take the statements with all four bounds; the others keep 0.9.x's statements, and
+  // their pganalyze series (0.9.x ignored the lower bounds)
+  private def hasLowerBound(criteria: SnapshotSelectionCriteria): Boolean =
+    criteria.minSequenceNr > 0L || criteria.minTimestamp > 0L
 
   override def postStop(): Unit = {
     if (database.allowShutdown) {

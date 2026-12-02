@@ -62,6 +62,13 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   val selectOneByPersistenceIdAndMaxSequenceNrAndMaxTimestamp: Sql =
     sql"$select and $sequenceNumber <= ? and $created <= ? $latest"
 
+  /** `persistence_id, max sequence_number, max created, min sequence_number, min created`: the most recent snapshot of
+    * a persistence id within all four bounds, each inclusive. Only for criteria with a lower bound: the others keep
+    * the statements above, and their pganalyze series.
+    */
+  val selectOneByCriteria: Sql =
+    sql"$select and $sequenceNumber <= ? and $created <= ? and $sequenceNumber >= ? and $created >= ? $latest"
+
   /** `persistence_id`: deletes every snapshot of a persistence id. */
   val deleteAllByPersistenceId: Sql = delete
 
@@ -79,4 +86,12 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
     */
   val deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp: Sql =
     sql"$delete and ${inTable(names.sequenceNumber)} <= ? and ${inTable(names.created)} <= ?"
+
+  /** `persistence_id, max sequence_number, max created, min sequence_number, min created`: deletes the snapshots of a
+    * persistence id within all four bounds, each inclusive. Only for criteria with a lower bound, as
+    * [[selectOneByCriteria]].
+    */
+  val deleteByCriteria: Sql =
+    sql"$delete and ${inTable(names.sequenceNumber)} <= ? and ${inTable(names.created)} <= ? and " ++
+      sql"${inTable(names.sequenceNumber)} >= ? and ${inTable(names.created)} >= ?"
 }
