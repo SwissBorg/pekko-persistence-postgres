@@ -1,7 +1,8 @@
 package org.apache.pekko.persistence.postgres.journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase}
+import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase, Sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, sql}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
 import org.slf4j.Logger
@@ -93,10 +94,12 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
   private val journalTableCfg = journalConfig.journalTableConfiguration
   private val partitionSize: Long = journalConfig.partitionsConfig.size.toLong
   private val partitionPrefix = journalConfig.partitionsConfig.prefix
-  private val schema = journalTableCfg.schemaName.map(_ + ".").getOrElse("")
+  private val schemaPrefix = journalTableCfg.schemaName.map(_ + ".").getOrElse("")
+  // The partitions' DDL writes its identifiers unquoted, as 0.9.x did: each one is checked to be a plain identifier
+  private val schema: Sql = journalTableCfg.schemaName.map(name => Sql.bareIdentifier(name) ++ sql".").getOrElse(sql"")
 
-  /** The sequence `ordering` is taken from, as 0.9.x named it. */
-  val sequenceName: String = s"$schema${journalTableCfg.tableName}_${journalTableCfg.columnNames.ordering}_seq"
+  /** The sequence `ordering` is taken from, as 0.9.x named it: a value, passed as a parameter or an escaped literal. */
+  val sequenceName: String = s"$schemaPrefix${journalTableCfg.tableName}_${journalTableCfg.columnNames.ordering}_seq"
 
   /** How far beyond the highest ordering the journal may reach the partitions are kept created. */
   val margin: Long =
@@ -172,7 +175,7 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
   // The sequence's last value, 0 when it never gave one. pg_sequence_last_value needs USAGE on the sequence, as
   // nextval does (reading the sequence relation would need SELECT).
   private def lastSequenceValue(connection: Connection): Long = {
-    val ps = connection.prepareStatement("select pg_sequence_last_value(?::regclass)")
+    val ps = connection.prepareStatement(OrderingPartitions.LastSequenceValueSql)
     try {
       ps.setString(1, sequenceName)
       val rs = ps.executeQuery()
@@ -195,9 +198,10 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
     }
   }
 
-  private val journalTable = schema + journalTableCfg.tableName
-  private val indexedColumns =
-    s"${journalTableCfg.columnNames.persistenceId}, ${journalTableCfg.columnNames.sequenceNumber}"
+  private val journalTable: Sql = schema ++ Sql.bareIdentifier(journalTableCfg.tableName)
+  private val indexedColumns: Sql =
+    sql"${Sql.bareIdentifier(journalTableCfg.columnNames.persistenceId)}, " ++
+      Sql.bareIdentifier(journalTableCfg.columnNames.sequenceNumber)
 
   // The partitions and their unique indexes, as 0.9.x created them
   private def createPartitions(connection: Connection, partitionNumbers: Seq[Long]): Unit = {
@@ -205,11 +209,12 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
       val name = s"${partitionPrefix}_$partitionNumber"
       val minRange = partitionNumber * partitionSize
       val maxRange = minRange + partitionSize
-      val partitionName = schema + name
-      val indexName = s"${name}_persistence_sequence_idx"
-      val table =
-        s"CREATE TABLE IF NOT EXISTS $partitionName PARTITION OF $journalTable FOR VALUES FROM ($minRange) TO ($maxRange)"
-      val index = s"CREATE UNIQUE INDEX IF NOT EXISTS $indexName ON $partitionName USING BTREE ($indexedColumns)"
+      val partitionName: Sql = schema ++ Sql.bareIdentifier(name)
+      val indexName: Sql = Sql.bareIdentifier(s"${name}_persistence_sequence_idx")
+      val table: Sql =
+        sql"CREATE TABLE IF NOT EXISTS $partitionName PARTITION OF $journalTable " ++
+          sql"FOR VALUES FROM (${Sql.literal(minRange)}) TO (${Sql.literal(maxRange)})"
+      val index: Sql = sql"CREATE UNIQUE INDEX IF NOT EXISTS $indexName ON $partitionName USING BTREE ($indexedColumns)"
       List(
         table -> s"$partitionName (ordering between $minRange and $maxRange)",
         index -> s"$indexName for partition $partitionName"
@@ -219,14 +224,14 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
     val statement = connection.createStatement()
     try {
       // All of them in one round trip; if any fails (another writer created one at the same time), one by one
-      try statement.execute(ddl.map(_._1).mkString(";\n"))
+      try statement.execute(Sql.join(ddl.map(_._1), ";\n"))
       catch {
         case NonFatal(_) => ddl.foreach { case (sql, details) => executeDdl(statement, sql, details) }
       }
     } finally statement.close()
   }
 
-  private def executeDdl(statement: java.sql.Statement, ddl: String, details: String): Unit =
+  private def executeDdl(statement: java.sql.Statement, ddl: Sql, details: String): Unit =
     try {
       statement.execute(ddl)
       logger.debug(s"Created $details")
@@ -240,6 +245,8 @@ private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCo
 }
 
 private[dao] object OrderingPartitions {
+
+  private[dao] val LastSequenceValueSql: Sql = sql"select pg_sequence_last_value(?::regclass)"
 
   private val AheadRetryNanos: Long = 10L * 1000 * 1000 * 1000
 

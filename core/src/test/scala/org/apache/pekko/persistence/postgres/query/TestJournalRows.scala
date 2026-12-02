@@ -2,8 +2,8 @@ package org.apache.pekko.persistence.postgres.query
 
 import org.apache.pekko.persistence.postgres.JournalRow
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
-import org.apache.pekko.persistence.postgres.db.{RowCodecs, TestDataSources}
-import org.apache.pekko.persistence.postgres.query.dao.ReadJournalQueries.{qualifiedName, quote}
+import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
 
 /** Writes journal rows straight into the test database, with the ordering they carry: journals with gaps, or written
   * by another layout.
@@ -27,11 +27,11 @@ object TestJournalRows {
       names.tags,
       names.metadata
     ).map(quote)
-    val sql =
-      s"insert into ${qualifiedName(journalTableCfg.schemaName, journalTableCfg.tableName)} " +
-        s"${columns.mkString("(", ", ", ")")} values ${columns.map(_ => "?").mkString("(", ", ", ")")}"
+    val insert: Sql =
+      sql"insert into ${qualified(journalTableCfg.schemaName, journalTableCfg.tableName)} " ++
+        sql"(${Sql.join(columns, ", ")}) values (${Sql.join(columns.map(_ => sql"?"), ", ")})"
     TestDataSources.withConnection { connection =>
-      val ps = connection.prepareStatement(sql)
+      val ps = connection.prepareStatement(insert)
       try {
         rows.grouped(batchSize).foreach { batch =>
           batch.foreach { row =>

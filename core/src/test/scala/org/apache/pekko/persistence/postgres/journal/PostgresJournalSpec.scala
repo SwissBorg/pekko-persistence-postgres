@@ -18,7 +18,8 @@ import org.apache.pekko.persistence.JournalProtocol.{
 }
 import org.apache.pekko.persistence.journal.JournalSpec
 import org.apache.pekko.persistence.postgres.config.*
-import org.apache.pekko.persistence.postgres.db.{Jdbc, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.{Jdbc, Sql, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.Sql.sql
 import org.apache.pekko.persistence.postgres.query.ScalaPostgresReadJournalOperations
 import org.apache.pekko.persistence.postgres.util.DropCreate
 import org.apache.pekko.persistence.postgres.util.Schema.*
@@ -136,9 +137,9 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
     // (max_sequence_number, min_ordering, max_ordering) of the persistence id in the journal metadata table
     def metadata(perId: String): Option[(Long, Long, Long)] = {
       val tableCfg = journalConfig.journalMetadataTableConfiguration
-      val table = (tableCfg.schemaName.toList :+ tableCfg.tableName).mkString(".")
+      val table = Sql.qualified(tableCfg.schemaName, tableCfg.tableName)
       TestDataSources.withConnection { c =>
-        Jdbc.option(c, s"select max_sequence_number, min_ordering, max_ordering from $table where persistence_id = ?")(
+        Jdbc.option(c, sql"select max_sequence_number, min_ordering, max_ordering from $table where persistence_id = ?")(
           _.setString(1, perId)
         )(rs => (rs.getLong(1), rs.getLong(2), rs.getLong(3)))
       }

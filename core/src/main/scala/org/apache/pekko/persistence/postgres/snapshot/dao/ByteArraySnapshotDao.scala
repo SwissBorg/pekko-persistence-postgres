@@ -7,7 +7,7 @@ package org.apache.pekko.persistence.postgres.snapshot.dao
 
 import org.apache.pekko.persistence.SnapshotMetadata
 import org.apache.pekko.persistence.postgres.config.SnapshotConfig
-import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, RowCodecs}
+import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, RowCodecs, Sql}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
 
@@ -101,14 +101,14 @@ class ByteArraySnapshotDao(database: PostgresDatabase, snapshotConfig: SnapshotC
     ps.setLong(2, value)
   }
 
-  private def selectOne(sql: String)(
+  private def selectOne(sql: Sql)(
       setParameters: PreparedStatement => Unit
   ): Future[Option[(SnapshotMetadata, Any)]] =
     database.readers.run { connection =>
       Jdbc.option(connection, sql)(setParameters)(RowCodecs.readSnapshotRow).map(toSnapshotData)
     }
 
-  private def execute(sql: String)(setParameters: PreparedStatement => Unit): Future[Unit] =
+  private def execute(sql: Sql)(setParameters: PreparedStatement => Unit): Future[Unit] =
     database.readers.run { connection =>
       Jdbc.execute(connection, sql)(setParameters)
       ()

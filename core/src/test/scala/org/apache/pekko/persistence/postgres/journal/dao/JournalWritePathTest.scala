@@ -5,7 +5,8 @@ import com.typesafe.config.ConfigValueFactory
 import io.circe.Json
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
-import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, Jdbc, PostgresDatabase, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, Jdbc, PostgresDatabase, Sql, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.Sql.sql
 import org.apache.pekko.persistence.postgres.util.Schema
 import org.apache.pekko.persistence.postgres.util.Schema.{Partitioned, Plain}
 
@@ -147,11 +148,11 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
       val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
       val jobs = hostile.map(pid => job(s"$pid-$setting", Seq(1L, 2L))).toVector
       TestDataSources.withConnection { connection =>
-        Jdbc.execute(connection, s"set standard_conforming_strings = $setting")(Jdbc.NoParameters)
+        Jdbc.execute(connection, Sql.unsafe(s"set standard_conforming_strings = $setting"))(Jdbc.NoParameters)
         partitions.attach(connection, jobs) shouldBe jobs
         new JournalRowsInsert(journalConfig.journalTableConfiguration).insert(connection, jobs)
         hostile.foreach { pid =>
-          Jdbc.option(connection, "select count(*) from journal where persistence_id = ?")(
+          Jdbc.option(connection, sql"select count(*) from journal where persistence_id = ?")(
             _.setString(1, s"$pid-$setting")
           )(_.getLong(1)) shouldBe Some(2L)
         }

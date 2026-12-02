@@ -2,7 +2,8 @@ package org.apache.pekko.persistence.postgres
 package journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
-import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs}
+import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, sql}
 
 import java.sql.Connection
 import scala.util.control.NonFatal
@@ -36,29 +37,29 @@ private[dao] final class JournalRowsInsert(
   /** Whether the statements return the `ordering` of the rows they insert. */
   val returnsOrdering: Boolean = orderingSequence.isDefined
 
-  private val rowPlaceholders: String = orderingSequence match {
-    case Some(sequence) => s"(nextval(${Jdbc.stringLiteral(sequence)}),$Placeholders)"
-    case None           => s"($Placeholders)"
+  private val rowPlaceholders: Sql = orderingSequence match {
+    case Some(sequence) => sql"(nextval(${Sql.literal(sequence)}),$Placeholders)"
+    case None           => sql"($Placeholders)"
   }
 
-  private val returning: String = if (returnsOrdering) s" returning ${quote(names.ordering)}" else ""
+  private val returning: Sql = if (returnsOrdering) sql" returning ${quote(names.ordering)}" else sql""
 
-  private val statementPrefix: String = {
-    val table = (journalTableCfg.schemaName.toList :+ journalTableCfg.tableName).map(quote).mkString(".")
+  private val statementPrefix: Sql = {
+    val table = Sql.qualified(journalTableCfg.schemaName, journalTableCfg.tableName)
     val columns = orderingSequence.map(_ => names.ordering).toList ++
       List(names.deleted, names.persistenceId, names.sequenceNumber, names.message, names.tags, names.metadata)
-    s"insert into $table ${columns.map(quote).mkString("(", ",", ")")} values "
+    sql"insert into $table (${Sql.join(columns.map(quote), ",")}) values "
   }
 
   // The texts of the statements of up to CachedStatements rows, built once
-  private val statements: Array[String] = Array.tabulate(CachedStatements + 1)(buildStatement)
+  private val statements: Array[Sql] = Array.tabulate(CachedStatements + 1)(buildStatement)
 
   // A group of placeholders per row (RowCodecs.setJournalRowColumns sets them), after nextval when it takes one
-  private def buildStatement(rows: Int): String =
-    Iterator.fill(rows)(rowPlaceholders).mkString(statementPrefix, ",", returning)
+  private def buildStatement(rows: Int): Sql =
+    statementPrefix ++ Sql.join(Iterator.fill(rows)(rowPlaceholders).toSeq, ",") ++ returning
 
   /** The statement inserting `rows` rows. Its text depends on the number of rows. */
-  private[dao] def statement(rows: Int): String =
+  private[dao] def statement(rows: Int): Sql =
     if (rows <= CachedStatements) statements(rows) else buildStatement(rows)
 
   /** Inserts the rows of the jobs, in order, with `connection` in auto-commit mode: one statement for up to
@@ -135,8 +136,6 @@ private[dao] object JournalRowsInsert {
   val MaxRows = 1000
 
   private val ColumnCount = 6
-  private val Placeholders = "?,?,?,?,?,?"
+  private val Placeholders: Sql = sql"?,?,?,?,?,?"
   private val CachedStatements = 64
-
-  private def quote(identifier: String): String = "\"" + identifier.replace("\"", "\"\"") + "\""
 }

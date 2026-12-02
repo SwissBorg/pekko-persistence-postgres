@@ -316,7 +316,10 @@ DAOs are still created by reflection, but receive the plugin's `PostgresDatabase
 
 `database.readers.run { connection => ... }` runs JDBC work on a reader thread and returns a `Future` completed on that
 thread; `db.Jdbc` runs a statement synchronously on a connection (its SQL text, a function setting its parameters, one
-reading each row), and `db.RowCodecs` sets and reads the plugin's row types. The journal's writes go through
+reading each row), and `db.RowCodecs` sets and reads the plugin's row types. The SQL text is a `db.Sql`, which a plain
+`String` is not: build it with the `sql` interpolator (`import Sql.{++, sql}`), whose arguments must be `Sql` too
+(`Sql.identifier` for names, `Sql.literal` for the rare value that cannot be a parameter), or `Sql.unsafe` for text
+written in full in the DAO's code. The journal's writes go through
 `database.writerLanes` (`LaneJob`, `BatchWriter`): see `FlatJournalDao` and `JournalWriteJob`.
 
 API changes for code extending the plugin's DAOs:
@@ -334,6 +337,8 @@ API changes for code extending the plugin's DAOs:
   `FlatJournalDao`, which writes on the lanes, is the simpler port), and one that overrode the old signature must move
   to the new one.
 - `FlatJournalDao.tagDao` is now typed `TagDao` (it was `SimpleTagDao`).
+- Added: `db.Sql`, the type of every statement's text, and `db.Jdbc`, which runs one. The `*Queries` and
+  `JournalStatements` classes hold `Sql` values (an `Sql` is a `String` for its readers).
 - Added, with default implementations: `TagIdResolver.cachedIdsFor` and
   `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached).
 - Added: `JournalDaoWithReplay` (`replayMessages`, `highestSequenceNrBeforeReplay`),

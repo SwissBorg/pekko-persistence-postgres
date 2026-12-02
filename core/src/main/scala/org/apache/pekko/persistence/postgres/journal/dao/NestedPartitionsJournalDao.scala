@@ -2,7 +2,8 @@ package org.apache.pekko.persistence.postgres.journal.dao
 
 import org.apache.pekko.persistence.postgres.JournalRow
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DbErrors, Jdbc, PostgresDatabase}
+import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase, Sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, sql}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
 import org.slf4j.Logger
@@ -42,7 +43,10 @@ private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: 
   private val journalTableCfg = journalConfig.journalTableConfiguration
   private val partitionSize: Long = journalConfig.partitionsConfig.size.toLong
   private val partitionPrefix = journalConfig.partitionsConfig.prefix
-  private val schema = journalTableCfg.schemaName.map(_ + ".").getOrElse("")
+  // The partitions' DDL writes its identifiers unquoted, as 0.9.x did: each one is checked to be a plain identifier
+  private val schema: Sql = journalTableCfg.schemaName.map(name => Sql.bareIdentifier(name) ++ sql".").getOrElse(sql"")
+  private val journalTable: Sql = schema ++ Sql.bareIdentifier(journalTableCfg.tableName)
+  private val sequenceNumberColumn: Sql = Sql.bareIdentifier(journalTableCfg.columnNames.sequenceNumber)
 
   // Persistence id -> the numbers of its sequence number partitions known to exist. Only the lane of a persistence id
   // updates its entry.
@@ -108,22 +112,24 @@ private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: 
     // tableName can contain only digits, letters and _ (underscore), all other characters will be replaced with _
     val sanitizedPersistenceId = persistenceId.replaceAll("\\W", "_")
     val tableName = s"${partitionPrefix}_$sanitizedPersistenceId"
+    val partitionTable: Sql = schema ++ Sql.bareIdentifier(tableName)
     // The partition bound cannot be a parameter of the DDL: an escaped literal
-    val persistenceIdLiteral = Jdbc.stringLiteral(persistenceId)
-    val persistenceIdPartition =
-      s"""CREATE TABLE IF NOT EXISTS ${schema + tableName} PARTITION OF ${schema + journalTableCfg.tableName} FOR VALUES IN ($persistenceIdLiteral) PARTITION BY RANGE (${journalTableCfg.columnNames.sequenceNumber})"""
+    val persistenceIdPartition: Sql =
+      sql"CREATE TABLE IF NOT EXISTS $partitionTable PARTITION OF $journalTable " ++
+        sql"FOR VALUES IN (${Sql.literal(persistenceId)}) PARTITION BY RANGE ($sequenceNumberColumn)"
     val sequenceNumberPartitions = partitionNumbers.map { partitionNumber =>
-      val name = s"${tableName}_$partitionNumber"
+      val name = schema ++ Sql.bareIdentifier(s"${tableName}_$partitionNumber")
       val minRange = partitionNumber * partitionSize
       val maxRange = minRange + partitionSize
-      val ddl =
-        s"""CREATE TABLE IF NOT EXISTS ${schema + name} PARTITION OF ${schema + tableName} FOR VALUES FROM ($minRange) TO ($maxRange)"""
+      val ddl: Sql =
+        sql"CREATE TABLE IF NOT EXISTS $name PARTITION OF $partitionTable " ++
+          sql"FOR VALUES FROM (${Sql.literal(minRange)}) TO (${Sql.literal(maxRange)})"
       (ddl, s"persistenceId = '$persistenceId' and sequenceNr between $minRange and $maxRange")
     }
     val statement = connection.createStatement()
     try {
       // All of them in one round trip; if any fails (another writer created one at the same time), one by one
-      try statement.execute((persistenceIdPartition :: sequenceNumberPartitions.map(_._1)).mkString(";\n"))
+      try statement.execute(Sql.join(persistenceIdPartition :: sequenceNumberPartitions.map(_._1), ";\n"))
       catch {
         case NonFatal(_) =>
           executePartitionDdl(statement, persistenceIdPartition, s"persistenceId = '$persistenceId'")
@@ -132,7 +138,7 @@ private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: 
     } finally statement.close()
   }
 
-  private def executePartitionDdl(statement: java.sql.Statement, ddl: String, partitionDetails: String): Unit =
+  private def executePartitionDdl(statement: java.sql.Statement, ddl: Sql, partitionDetails: String): Unit =
     try {
       statement.execute(ddl)
       logger.debug(s"Created missing journal partition for $partitionDetails")

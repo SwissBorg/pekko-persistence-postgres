@@ -99,10 +99,4 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
       """select "ord" from "my_schema"."my_journal" where "ord" > ? order by "ord" limit ?"""
     q.maxOrdering shouldBe """select max("ord") from "my_schema"."my_journal""""
   }
-
-  it should "escape the quotes of identifiers" in {
-    ReadJournalQueries.quote("""we"ird""") shouldBe """"we""ird""""
-    ReadJournalQueries.qualifiedName(None, "journal") shouldBe """"journal""""
-    ReadJournalQueries.qualifiedName(Some("s"), "journal") shouldBe """"s"."journal""""
-  }
 }
