@@ -55,10 +55,10 @@ abstract class LaneJob {
   * writer up to the writer's batch weight, writes them all at once (for the journal: one multi-row INSERT in
   * auto-commit mode, a single round trip), then completes every job of the batch, on the lane thread.
   *
-  * On any failure of a batch, every job of the batch fails (a write whose outcome is unknown is never retried), the
-  * connection is discarded and a fresh one is borrowed right away, before the next batch. With a network timeout
-  * (`db.writer-network-timeout`), a statement whose answer does not arrive in time is such a failure: a dead socket
-  * cannot block a lane, and the persistence ids routed to it, for good.
+  * On any failure of a batch, every job of the batch fails (a write whose outcome is unknown is never retried); after a
+  * connection failure, the connection is discarded and a fresh one is borrowed right away, before the next batch. With
+  * a network timeout (`db.writer-network-timeout`, off by default), a statement whose answer does not arrive in time is
+  * such a failure, at the price of an INSERT that may still commit after its writes were reported failed.
   */
 final class WriterLanes private[db] (
     dataSource: DataSource,
@@ -178,12 +178,21 @@ final class WriterLanes private[db] (
           // Fatal errors included: a job left uncompleted would leave its persistent actor waiting forever
           batch.foreach(_.fail(t))
           if (pinned.isPinned) {
-            pinned.discard()
-            pinned.ensureQuietly()
+            // A statement that failed on its own leaves the connection usable (an INSERT over several statements rolls
+            // back and restores auto-commit): the lane replaces it only after a connection failure or a fatal error,
+            // or when a transaction was left open
+            if (DbErrors.mustReplaceConnection(t) || !inAutoCommit(pinned.get())) {
+              pinned.discard()
+              pinned.ensureQuietly()
+            } else pinned.afterUse(System.nanoTime())
           }
           if (!NonFatal(t)) log.error(s"${thread.getName} failed a batch with a fatal error", t)
       } finally batch.clear()
     }
+
+    private def inAutoCommit(connection: java.sql.Connection): Boolean =
+      try connection.getAutoCommit
+      catch { case NonFatal(_) => false }
 
     def failQueued(): Unit = {
       var job = queue.poll()

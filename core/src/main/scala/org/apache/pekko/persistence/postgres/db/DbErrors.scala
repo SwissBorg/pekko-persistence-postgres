@@ -21,4 +21,14 @@ object DbErrors {
       state == null || state.startsWith("08") || state.startsWith("57")
     case _ => true
   }
+
+  /** Whether a plugin thread must replace its connection after `e` failed an operation on it: a fatal error, or an
+    * `SQLException` that [[isConnectionFailure]] classifies as such. A statement that failed on its own (a unique
+    * violation, a serialization error, a bad row) leaves the connection usable, as long as no transaction was left open,
+    * which the caller checks.
+    */
+  def mustReplaceConnection(e: Throwable): Boolean = e match {
+    case sql: SQLException => isConnectionFailure(sql)
+    case _                 => !scala.util.control.NonFatal(e)
+  }
 }

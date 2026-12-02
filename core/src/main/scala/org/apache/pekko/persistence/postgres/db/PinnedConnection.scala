@@ -113,15 +113,28 @@ private[postgres] final class PinnedConnection(dataSource: DataSource, pinning: 
     else if (connection eq null) RetryBorrowNanos
     else math.max(MinWaitNanos, math.min(lastUsed + keepaliveIntervalNanos, pinnedAt + maxLifetimeNanos) - now)
 
-  /** Returns the connection to the pool. */
+  /** Returns the connection to the pool. A connection whose network timeout cannot be restored is discarded instead:
+    * its state is unknown, and returning it would hand this thread's timeout to the pool's next user. Either way the
+    * connection leaves this thread, so its pool slot is never lost.
+    */
   def release(): Unit =
     if (connection ne null) {
-      val c = connection
-      connection = null
-      try {
-        if (previousNetworkTimeout >= 0) c.setNetworkTimeout(DirectExecutor, previousNetworkTimeout)
-        c.close()
-      } catch { case NonFatal(e) => log.debug(s"$owner failed to return a connection to the pool", e) }
+      val restored =
+        try {
+          if (previousNetworkTimeout >= 0) connection.setNetworkTimeout(DirectExecutor, previousNetworkTimeout)
+          true
+        } catch {
+          case NonFatal(e) =>
+            log.debug(s"$owner failed to restore the network timeout of a connection, it discards it", e)
+            false
+        }
+      if (!restored) discard()
+      else {
+        val c = connection
+        connection = null
+        try c.close()
+        catch { case NonFatal(e) => log.debug(s"$owner failed to return a connection to the pool", e) }
+      }
     }
 
   /** Drops the connection after a failure: evicted from a HikariCP pool, so that no one gets it back, closed

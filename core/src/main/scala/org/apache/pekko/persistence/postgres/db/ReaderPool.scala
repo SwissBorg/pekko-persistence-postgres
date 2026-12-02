@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres.db
 
 import org.slf4j.{Logger, LoggerFactory}
 
-import java.sql.{Connection, SQLException}
+import java.sql.Connection
 import java.util.concurrent.{ConcurrentLinkedQueue, LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import javax.sql.DataSource
@@ -20,8 +20,9 @@ import scala.util.control.NonFatal
   *
   * Threads start on demand, when a task is queued and no reader is idle, up to the limit; a started reader keeps its
   * connection. A task runs on one reader thread from start to end with the connection in auto-commit mode; it may open
-  * a transaction (a cursor with a fetch size, for a large scan) but must end it. After a task fails with an
-  * SQLException, or leaves a transaction open, its connection is discarded and the next task gets a fresh one.
+  * a transaction (a cursor with a fetch size, for a large scan) but must end it. After a task fails on a connection
+  * failure ([[DbErrors.mustReplaceConnection]]), or leaves a transaction open, its connection is discarded and the next
+  * task gets a fresh one; a statement that failed on its own leaves the connection to the next task.
   *
   * When the limit is lowered ([[limitTo]]: the database started its writer lanes, which take connections of the same
   * pool), the readers above it stop as soon as they are idle and give their connections back.
@@ -195,7 +196,7 @@ final class ReaderPool private[db] (
         if (rotate) pinned.afterUse(now)
       } catch {
         case t: Throwable =>
-          if (!NonFatal(t) || t.isInstanceOf[SQLException] || !leftInAutoCommit(connection)) {
+          if (DbErrors.mustReplaceConnection(t) || !leftInAutoCommit(connection)) {
             pinned.discard()
             reusable = false
           }

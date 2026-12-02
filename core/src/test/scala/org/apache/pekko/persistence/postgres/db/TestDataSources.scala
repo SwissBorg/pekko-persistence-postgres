@@ -56,6 +56,8 @@ class CountingDataSource(underlying: DataSource) extends DataSource {
   val borrowed = new AtomicInteger()
   val closed = new AtomicInteger()
   val validations = new AtomicInteger()
+  // When set, a connection fails its second setNetworkTimeout call: the one restoring the timeout it had
+  @volatile var failRestoringNetworkTimeout = false
 
   override def getConnection: Connection = {
     borrowed.incrementAndGet()
@@ -72,11 +74,15 @@ class CountingDataSource(underlying: DataSource) extends DataSource {
         getClass.getClassLoader,
         Array[Class[?]](classOf[Connection]),
         new InvocationHandler {
+          private val networkTimeoutsSet = new AtomicInteger()
           override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = {
             method.getName match {
               case "isValid" => validations.incrementAndGet()
               case "close"   => closed.incrementAndGet()
-              case _         => ()
+              case "setNetworkTimeout"
+                  if networkTimeoutsSet.incrementAndGet() >= 2 && failRestoringNetworkTimeout =>
+                throw new java.sql.SQLException("cannot restore the network timeout")
+              case _ => ()
             }
             val actualArgs: Array[AnyRef] = if (args eq null) Array.empty[AnyRef] else args
             try method.invoke(connection, actualArgs*)

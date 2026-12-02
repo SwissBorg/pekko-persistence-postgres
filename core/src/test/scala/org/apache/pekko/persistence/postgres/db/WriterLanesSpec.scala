@@ -179,7 +179,7 @@ class WriterLanesSpec extends SimpleSpec {
     }
   }
 
-  "A writer lane" should "fail every job of a failing batch, then write the next one on a fresh connection" in {
+  "A writer lane" should "fail every job of a failing batch, and keep its connection after a statement error" in {
     val dataSource = new CountingDataSource(simple())
     withLanes(dataSource, lanes = 1) { lanes =>
       val writer = new TestWriter(maxBatchWeight = 100)
@@ -204,13 +204,44 @@ class WriterLanesSpec extends SimpleSpec {
       val next = new TestJob("other", Seq(8L), writer)
       lanes.submit("other", next)
       next.future.futureValue
-      val nextBackend = writer.batches.asScala.last._2
-      nextBackend should not be firstBackend
+      // a unique violation leaves the connection usable: the lane keeps it
+      writer.batches.asScala.last._2 shouldBe firstBackend
       rowsOf("other") shouldBe List(8L)
-      // the failed connection was dropped: the initial one and the fresh one were borrowed
-      dataSource.borrowed.get shouldBe 2
-      dataSource.closed.get shouldBe 1
+      dataSource.borrowed.get shouldBe 1
+      dataSource.closed.get shouldBe 0
     }
+  }
+
+  it should "replace its connection after a connection failure, then write on a fresh one" in {
+    val dataSource = new CountingDataSource(simple())
+    withLanes(dataSource, lanes = 1) { lanes =>
+      val writer = new TestWriter(maxBatchWeight = 100)
+      val first = new TestJob("pid-term", Seq(1L), writer)
+      lanes.submit("pid-term", first)
+      first.future.futureValue
+      val firstBackend = writer.batches.asScala.head._2
+      executeSql(s"select pg_terminate_backend($firstBackend)")
+      val failed = new TestJob("pid-term", Seq(2L), writer)
+      lanes.submit("pid-term", failed)
+      failed.future.failed.futureValue shouldBe a[SQLException]
+      val next = new TestJob("pid-term", Seq(3L), writer)
+      lanes.submit("pid-term", next)
+      next.future.futureValue
+      writer.batches.asScala.last._2 should not be firstBackend
+      dataSource.borrowed.get shouldBe 2
+    }
+  }
+
+  "A pinned connection" should "give its slot back to the pool even when its network timeout cannot be restored" in {
+    // Regression: a failing setNetworkTimeout skipped close(), so the connection never went back to the pool
+    val dataSource = new CountingDataSource(simple())
+    dataSource.failRestoringNetworkTimeout = true
+    val connection =
+      new PinnedConnection(dataSource, pinning().copy(pin = false, networkTimeout = Some(5.seconds)), "t")
+    backendPid(connection.get())
+    connection.afterUse(System.nanoTime())
+    connection.isPinned shouldBe false
+    dataSource.closed.get shouldBe 1
   }
 
   it should "fail the jobs when no connection can be borrowed, and write once the database is reachable again" in {

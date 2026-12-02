@@ -66,7 +66,7 @@ class ReaderPoolSpec extends SimpleSpec {
     }
   }
 
-  it should "fail a read that fails, and run the next one on a fresh connection" in {
+  it should "fail a read whose statement fails, and keep its connection for the next one" in {
     val dataSource = new CountingDataSource(simple())
     withReaders(dataSource, maxThreads = 1) { readers =>
       val before = readers.run(backendPid).futureValue
@@ -78,8 +78,18 @@ class ReaderPoolSpec extends SimpleSpec {
         }
         .failed
         .futureValue shouldBe a[SQLException]
-      val after = readers.run(backendPid).futureValue
-      after should not be before
+      readers.run(backendPid).futureValue shouldBe before
+      dataSource.closed.get shouldBe 0
+    }
+  }
+
+  it should "run the next read on a fresh connection after a connection failure" in {
+    val dataSource = new CountingDataSource(simple())
+    withReaders(dataSource, maxThreads = 1) { readers =>
+      val before = readers.run(backendPid).futureValue
+      executeSql(s"select pg_terminate_backend($before)")
+      readers.run(backendPid).failed.futureValue shouldBe a[SQLException]
+      readers.run(backendPid).futureValue should not be before
       dataSource.closed.get shouldBe 1
     }
   }
