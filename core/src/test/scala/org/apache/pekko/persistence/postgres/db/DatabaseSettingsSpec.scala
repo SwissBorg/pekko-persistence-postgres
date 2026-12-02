@@ -346,6 +346,29 @@ class DatabaseSettingsSpec extends SimpleSpec {
     fallback.message should startWith("its legacy slick block")
   }
 
+  it should "tell the keys only a database provider reads from those the plugin reads, in a provider's config" in {
+    // Regression: every key of slick.db missing from db was reported as read by the plugin, and slick.poolName, which
+    // a database provider reads, as unused
+    val fallback = DatabaseSettings(ConfigFactory.parseString("""
+        |slick {
+        |  profile = "org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile$"
+        |  poolName = "journal-writer"
+        |  db {
+        |    connection { host = "aurora", database = "journal", user = "u", password = "secret-value" }
+        |    hikari { maximum-pool-size = 10, minimum-idle = 1 }
+        |    doobie { transactor-thread-pool-size = 10 }
+        |    queueSize = 10000
+        |  }
+        |}
+        |""".stripMargin)).legacyFallback.get
+    fallback.keysRead shouldBe List("slick.db.queueSize")
+    fallback.keysForProvider shouldBe
+      List("slick.db.connection", "slick.db.doobie", "slick.db.hikari", "slick.poolName")
+    fallback.keysUnused shouldBe List("slick.profile")
+    fallback.message should include("which the plugin does not read itself")
+    fallback.message should not include "secret-value"
+  }
+
   it should "be logged once when the database is created" in {
     import ch.qos.logback.classic.{Level, Logger => LogbackLogger}
     import ch.qos.logback.classic.spi.ILoggingEvent

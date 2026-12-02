@@ -150,7 +150,8 @@ final class DatabaseSettings private (
 
   override def toString: String =
     s"DatabaseSettings(url=$url, user=$user, jndiName=$jndiName, poolName=$poolName, maxConnections=$maxConnections, " +
-      s"pinConnections=$pinConnections, writerLanes=$writerLanes, readerThreads=$readerThreads, keepalive=$connectionKeepaliveInterval, " +
+      s"pinConnections=$pinConnections, writerLanes=$writerLanes, readerThreads=$readerThreads, " +
+      s"keepalive=$connectionKeepaliveInterval, " +
       s"maxPinnedLifetime=$maxPinnedConnectionLifetime, writerNetworkTimeout=$writerNetworkTimeout)"
 }
 
@@ -177,8 +178,17 @@ object DatabaseSettings {
     * @param keysUnused
     *   the keys of the legacy block that nothing reads: set in the `db` block too (under any of their names), or
     *   ignored since the plugin no longer runs on Slick (`slick.profile`, `numThreads`, ...)
+    * @param keysForProvider
+    *   the keys of the legacy `slick` block that are not settings of the plugin (a provider's `slick.poolName` and its
+    *   `slick.db.connection`, `hikari` and `doobie` blocks, for instance): only a database provider reading them uses
+    *   them
     */
-  final case class LegacyFallback(origin: String, keysRead: List[String], keysUnused: List[String]) {
+  final case class LegacyFallback(
+      origin: String,
+      keysRead: List[String],
+      keysUnused: List[String],
+      keysForProvider: List[String] = Nil
+  ) {
     def message: String = {
       val read =
         if (keysRead.isEmpty) ""
@@ -186,11 +196,20 @@ object DatabaseSettings {
           s"it reads ${keysRead.mkString(", ")} from the legacy slick block ($origin). Move them to the plugin's db " +
             "block: the slick block is only read as a fallback for configurations of 0.9.x, and a later " +
             "version will stop reading it."
+      val provider =
+        if (keysForProvider.isEmpty) ""
+        else
+          s"${if (read.isEmpty) s"its legacy slick block ($origin) holds " else " It also holds "}" +
+            s"${keysForProvider.mkString(", ")}, which the plugin does not read itself: only a database provider " +
+            "reading them uses them; move them to the db block with the rest if yours reads them there."
       val unused =
         if (keysUnused.isEmpty) ""
-        else s"${if (read.isEmpty) s"its legacy slick block ($origin) is no longer read: " else " "}" +
-          s"${keysUnused.mkString(", ")} ${if (keysUnused.size == 1) "is" else "are"} unused and can be removed."
-      read + unused
+        else {
+          val intro =
+            if (read.isEmpty && provider.isEmpty) s"its legacy slick block ($origin) is no longer read: " else " "
+          s"$intro${keysUnused.mkString(", ")} ${if (keysUnused.size == 1) "is" else "are"} unused and can be removed."
+        }
+      read + provider + unused
     }
   }
 
@@ -212,6 +231,37 @@ object DatabaseSettings {
   private val IgnoredLegacyDbKeys: Set[String] =
     Set("numThreads", "connectionPool", "keepAliveConnection", "autoCommit")
 
+  // The keys of a db (or legacy slick.db) block that the plugin reads itself, under all their names: every other key is
+  // left to the database provider. Keep in line with the settings read above.
+  private val PluginDbKeys: Set[String] = Aliases.flatten.toSet ++ Set(
+    "password",
+    "jndiName",
+    "jndiDbName",
+    "poolName",
+    "connectionTimeout",
+    "validationTimeout",
+    "idleTimeout",
+    "maxLifetime",
+    "leakDetectionThreshold",
+    "connectionTestQuery",
+    "connectionInitSql",
+    "catalog",
+    "schema",
+    "readOnly",
+    "registerMbeans",
+    "exceptionOverrideClassName",
+    "isolateInternalQueries",
+    "allowPoolSuspension",
+    "properties",
+    "pin-connections",
+    "writer-lanes",
+    "reader-threads",
+    "queueSize",
+    "connection-keepalive-interval",
+    "max-pinned-connection-lifetime",
+    "writer-network-timeout"
+  )
+
   private def legacyFallbackOf(container: Config, db: Config, legacy: Config): Option[LegacyFallback] = {
     val legacyDb = subConfig(legacy, "db")
     // Top-level keys, except the properties block, whose properties merge one by one
@@ -223,17 +273,29 @@ object DatabaseSettings {
     def setInDb(key: String): Boolean =
       if (key.startsWith("properties.")) db.hasPath(s"properties.\"${key.stripPrefix("properties.")}\"")
       else namesOf(key).exists(db.hasPath)
-    val (dbUnused, dbRead) =
+    val (dbUnused, dbSet) =
       dbKeys.partition(key => IgnoredLegacyDbKeys.contains(key) || setInDb(key))
+    val (dbRead, forProvider) =
+      dbSet.partition(key => key.startsWith("properties.") || PluginDbKeys.contains(key))
     // jndiName and jndiDbName may also sit in the slick block itself, where the db block wins
     val jndi = List("jndiName", "jndiDbName").filter(key => legacy.hasPath(key))
     val (jndiUnused, jndiRead) = jndi.partition(key => db.hasPath(key))
-    // Everything else in the slick block (profile, ...) configured Slick only
-    val other = legacy.root().keySet().asScala.toList.sorted.filterNot(key => key == "db" || jndi.contains(key))
+    // Everything else in the slick block: profile configured Slick only; another key (a provider's poolName, say) may
+    // be read by a database provider
+    val (slickOnly, otherForProvider) = legacy
+      .root()
+      .keySet()
+      .asScala
+      .toList
+      .sorted
+      .filterNot(key => key == "db" || jndi.contains(key))
+      .partition(_ == "profile")
     val read = dbRead.map(k => s"slick.db.$k") ++ jndiRead.map(k => s"slick.$k")
-    val unused = dbUnused.map(k => s"slick.db.$k") ++ jndiUnused.map(k => s"slick.$k") ++ other.map(k => s"slick.$k")
-    if (read.isEmpty && unused.isEmpty) None
-    else Some(LegacyFallback(container.getValue("slick").origin().description(), read, unused))
+    val unused =
+      dbUnused.map(k => s"slick.db.$k") ++ jndiUnused.map(k => s"slick.$k") ++ slickOnly.map(k => s"slick.$k")
+    val provider = forProvider.map(k => s"slick.db.$k") ++ otherForProvider.map(k => s"slick.$k")
+    if (read.isEmpty && unused.isEmpty && provider.isEmpty) None
+    else Some(LegacyFallback(container.getValue("slick").origin().description(), read, unused, provider))
   }
 
   /** The settings of the database of a plugin configured in `container` (`postgres-journal`, ...). Its `db` block wins
