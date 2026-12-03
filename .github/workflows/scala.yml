@@ -18,7 +18,7 @@ jobs:
         scala: [ 3.9.0 ]
     services:
       postgres:
-        image: postgres:15
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: docker
           POSTGRES_USER: docker
@@ -33,4 +33,4 @@ jobs:
         jvm: ${{matrix.java}}
         apps: sbt
     - name: Run tests
-      run: sbt ++${{ matrix.scala }} test
+      run: sbt ++${{ matrix.scala }} scalafmtCheckAll test
