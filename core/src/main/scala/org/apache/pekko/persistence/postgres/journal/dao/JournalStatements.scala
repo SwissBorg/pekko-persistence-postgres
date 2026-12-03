@@ -38,9 +38,9 @@ final class JournalStatements(
   private val columns = journalTableCfg.columnNames
   private val metadataColumns = metadataTableCfg.columnNames
   private val journal = qualified(journalTableCfg.schemaName, journalTableCfg.tableName)
-  // A column qualified with the journal table's name, as 0.9.x (Slick) wrote the WHERE clauses of its updates: the
-  // same parse tree, so the same fingerprint in pg_stat_statements and pganalyze as before
-  private def inJournal(column: String): Sql = sql"${quote(journalTableCfg.tableName)}.${quote(column)}"
+  // A column qualified with the journal table's full name, schema included, as 0.9.x (Slick) wrote the WHERE clauses
+  // of its updates: the same parse tree, so the same fingerprint in pg_stat_statements and pganalyze as before
+  private def inJournal(column: String): Sql = sql"$journal.${quote(column)}"
   private val metadata = qualified(metadataTableCfg.schemaName, metadataTableCfg.tableName)
   private val persistenceId = quote(columns.persistenceId)
   private val sequenceNumber = quote(columns.sequenceNumber)

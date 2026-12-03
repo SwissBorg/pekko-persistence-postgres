@@ -204,7 +204,9 @@ What to check:
 ### Statements in pganalyze and pg_stat_statements
 
 pganalyze groups statements by their fingerprint (the parse tree, constants and parameters left out). Most of the
-plugin's statements keep the fingerprint they had with Slick, so their series continue across the upgrade:
+plugin's statements keep the fingerprint they had with Slick, with or without a `schemaName`, so their series continue
+across the upgrade. Where Slick qualified the columns of a `WHERE` clause (the journal's in-place update and logical
+delete, the snapshot deletes), the plugin qualifies them the same way, with the schema when one is configured:
 
 - the journal INSERT of the plain and nested partitions layouts (one row or several: a multi-row INSERT has the
   fingerprint of the single-row one), the highest sequence number without journal metadata, the journal's in-place

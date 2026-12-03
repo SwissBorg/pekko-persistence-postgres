@@ -30,9 +30,9 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   // The columns of RowCodecs.readSnapshotRow and setSnapshotRow, in their order
   private val columns = Sql.join(List(persistenceId, sequenceNumber, created, snapshot, metadata), ", ")
 
-  // Columns qualified with the table's name, as 0.9.x (Slick) wrote the WHERE clauses of its deletes: the same parse
-  // tree, so the same fingerprint in pg_stat_statements and pganalyze as before
-  private def inTable(column: String): Sql = sql"${quote(snapshotTableCfg.tableName)}.${quote(column)}"
+  // Columns qualified with the table's full name, schema included, as 0.9.x (Slick) wrote the WHERE clauses of its
+  // deletes: the same parse tree, so the same fingerprint in pg_stat_statements and pganalyze as before
+  private def inTable(column: String): Sql = sql"$table.${quote(column)}"
 
   private val select = sql"select $columns from $table where $persistenceId = ?"
   private val delete = sql"delete from $table where ${inTable(names.persistenceId)} = ?"

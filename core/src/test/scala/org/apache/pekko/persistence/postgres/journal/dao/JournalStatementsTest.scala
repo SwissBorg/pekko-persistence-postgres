@@ -85,5 +85,12 @@ class JournalStatementsTest extends AnyFlatSpec with Matchers {
       """where "pid" = ? and "deleted" = false and "seq_nr" >= ? and "seq_nr" <= ? and "ord" >= coalesce((select """ +
       """"min_ord" from "meta_schema"."my_metadata" where "meta_pid" = ? limit 1), ?) order by "seq_nr" limit ?"""
     s.hardDeleteSql should include("""delete from "my_schema"."my_journal" where "pid" = ? and "seq_nr" < """)
+    // With a schema, 0.9.x (Slick) qualified the WHERE columns of its updates with the schema too: same fingerprint
+    s.markAsDeletedSql shouldBe
+      """update "my_schema"."my_journal" set "deleted" = true where "my_schema"."my_journal"."pid" = ? and """ +
+      """"my_schema"."my_journal"."seq_nr" <= ? and "my_schema"."my_journal"."deleted" = false"""
+    s.updateSql shouldBe
+      """update "my_schema"."my_journal" set "message" = ?, "metadata" = ? where "my_schema"."my_journal"."pid" = ? """ +
+      """and "my_schema"."my_journal"."seq_nr" = ?"""
   }
 }

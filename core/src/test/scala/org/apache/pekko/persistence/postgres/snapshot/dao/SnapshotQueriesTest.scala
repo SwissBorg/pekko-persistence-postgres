@@ -96,6 +96,20 @@ class SnapshotQueriesTest extends TablesTestSpec {
       """select "pid", "seqNr", "createdAt", "payload", "meta" from "My Schema"."Snapshot V2" where "pid" = ? and "seqNr" <= ? order by "seqNr" desc limit 1"""
     custom.insertOrUpdate shouldBe
       """insert into "My Schema"."Snapshot V2" ("pid", "seqNr", "createdAt", "payload", "meta") values (?, ?, ?, ?, ?) on conflict ("pid", "seqNr") do update set "createdAt" = excluded."createdAt", "payload" = excluded."payload", "meta" = excluded."meta""""
+    // With a schema, 0.9.x (Slick) qualified the WHERE columns of its deletes with the schema too: same fingerprint
+    val qualified = "\"My Schema\".\"Snapshot V2\""
+    custom.deleteAllByPersistenceId shouldBe s"""delete from $qualified where $qualified."pid" = ?"""
+    custom.deleteByPersistenceIdAndSequenceNr shouldBe
+      s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" = ?"""
+    custom.deleteByPersistenceIdUpToMaxTimestamp shouldBe
+      s"""delete from $qualified where $qualified."pid" = ? and $qualified."createdAt" <= ?"""
+    custom.deleteByPersistenceIdUpToMaxSequenceNr shouldBe
+      s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" <= ?"""
+    custom.deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp shouldBe
+      s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" <= ? and $qualified."createdAt" <= ?"""
+    custom.deleteByCriteria shouldBe
+      s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" <= ? and $qualified."createdAt" """ +
+        s"""<= ? and $qualified."seqNr" >= ? and $qualified."createdAt" >= ?"""
   }
 
   it should "double the quotes inside an identifier" in {
