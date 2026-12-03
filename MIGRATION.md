@@ -193,13 +193,26 @@ What to check:
   escaped literal: 0.9.x wrote it as is, so a quote in a persistence id broke the DDL or ran SQL of its choosing. A
   persistence id whose partitions cannot be created fails alone; the other persistence ids of the batch are written
   (0.9.x failed the whole batch).
+- Partitioned and nested partitions layouts: the partition DDL writes its identifiers unquoted, as 0.9.x did, but each
+  one must now be a plain ASCII identifier, `[A-Za-z_][A-Za-z0-9_$]*` (0.9.x wrote them unchecked, so a name from the
+  configuration could change the statement). The names checked are the journal's `schemaName` and `tableName`, the
+  `sequenceNumber` column, the `persistenceId` column for the partitioned layout, and `partitions.prefix`. A name
+  that fails the check fails the creation of the journal DAO, except the partition prefix, which is checked when the
+  first partition is created (the first write of the partitioned layout, the first write of each persistence id for
+  the nested one) and fails that write. The plain layout does not write DDL and quotes every identifier.
 - Tags: a tag used for the first time is resolved with one `INSERT ... ON CONFLICT` statement (PostgreSQL 9.5 or
   later).
 - Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
   layout each take one statement where 0.9.x ran two lookups.
 - Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
   0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
-  below it. Criteria without a lower bound, the default, behave and run as before.
+  below it. Criteria without a lower bound behave and run as before: recovery (`SnapshotSelectionCriteria.Latest`)
+  and a classic `deleteSnapshots(SnapshotSelectionCriteria(maxSequenceNr = ...))`. Pekko Typed's snapshot retention
+  does send a lower bound: `RetentionCriteria.snapshotEvery(n, keepN)` deletes the snapshots from
+  `upper - keepN * n`, so once an entity is past that window each retention delete runs the new four-bound statement
+  (a new pganalyze series), and deletes only the window. A snapshot left below it (an earlier delete that failed, a
+  retention setting changed since) is no longer swept by a later delete, as it was with 0.9.x: delete it with
+  criteria that have no lower bound.
 
 ### Statements in pganalyze and pg_stat_statements
 
