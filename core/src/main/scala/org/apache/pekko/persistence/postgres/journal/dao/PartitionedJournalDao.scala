@@ -1,7 +1,7 @@
 package org.apache.pekko.persistence.postgres.journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase, Sql}
+import org.apache.pekko.persistence.postgres.db.{DbErrors, Jdbc, PostgresDatabase, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, sql}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
@@ -175,7 +175,7 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
   // The sequence's last value, 0 when it never gave one. pg_sequence_last_value needs USAGE on the sequence, as
   // nextval does (reading the sequence relation would need SELECT).
   private def lastSequenceValue(connection: Connection): Long = {
-    val ps = connection.prepareStatement(OrderingPartitions.LastSequenceValueSql)
+    val ps = Jdbc.prepare(connection, OrderingPartitions.LastSequenceValueSql)
     try {
       ps.setString(1, sequenceName)
       val rs = ps.executeQuery()
@@ -224,7 +224,7 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
     val statement = connection.createStatement()
     try {
       // All of them in one round trip; if any fails (another writer created one at the same time), one by one
-      try statement.execute(Sql.join(ddl.map(_._1), ";\n"))
+      try Jdbc.executeText(statement, Sql.join(ddl.map(_._1), ";\n"))
       catch {
         case NonFatal(_) => ddl.foreach { case (sql, details) => executeDdl(statement, sql, details) }
       }
@@ -233,7 +233,7 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
 
   private def executeDdl(statement: java.sql.Statement, ddl: Sql, details: String): Unit =
     try {
-      statement.execute(ddl)
+      Jdbc.executeText(statement, ddl)
       logger.debug(s"Created $details")
     } catch {
       case ex: SQLException if DbErrors.isAlreadyExists(ex) =>

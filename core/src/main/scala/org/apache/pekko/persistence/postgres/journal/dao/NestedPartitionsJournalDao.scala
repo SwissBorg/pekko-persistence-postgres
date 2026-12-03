@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres.journal.dao
 
 import org.apache.pekko.persistence.postgres.JournalRow
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DbErrors, PostgresDatabase, Sql}
+import org.apache.pekko.persistence.postgres.db.{DbErrors, Jdbc, PostgresDatabase, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, sql}
 import org.apache.pekko.serialization.Serialization
 import org.apache.pekko.stream.Materializer
@@ -137,7 +137,7 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
     val statement = connection.createStatement()
     try {
       // All of them in one round trip; if any fails (another writer created one at the same time), one by one
-      try statement.execute(Sql.join(persistenceIdPartition :: sequenceNumberPartitions.map(_._1), ";\n"))
+      try Jdbc.executeText(statement, Sql.join(persistenceIdPartition :: sequenceNumberPartitions.map(_._1), ";\n"))
       catch {
         case NonFatal(_) =>
           executePartitionDdl(statement, persistenceIdPartition, s"persistenceId = '$persistenceId'")
@@ -148,7 +148,7 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
 
   private def executePartitionDdl(statement: java.sql.Statement, ddl: Sql, partitionDetails: String): Unit =
     try {
-      statement.execute(ddl)
+      Jdbc.executeText(statement, ddl)
       logger.debug(s"Created missing journal partition for $partitionDetails")
     } catch {
       case ex: SQLException if DbErrors.isAlreadyExists(ex) =>

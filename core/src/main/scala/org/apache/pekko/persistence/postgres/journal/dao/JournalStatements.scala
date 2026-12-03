@@ -3,7 +3,7 @@ package journal.dao
 
 import io.circe.Json
 import org.apache.pekko.persistence.postgres.config.{JournalMetadataTableConfiguration, JournalTableConfiguration}
-import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql}
+import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 import org.postgresql.PGStatement
 import org.postgresql.jdbc.PgResultSet
@@ -140,7 +140,7 @@ final class JournalStatements(
     * `use-journal-metadata`.
     */
   def highestSequenceNr(connection: Connection, persistenceId: String): Long = {
-    val ps = connection.prepareStatement(highestSql)
+    val ps = Jdbc.prepare(connection, highestSql)
     try {
       setHighestParameters(ps, persistenceId)
       readHighest(ps.executeQuery())
@@ -159,7 +159,7 @@ final class JournalStatements(
   def highestSequenceNrAndReplayed(connection: Connection, persistenceId: String, fromSequenceNr: Long, limit: Long)(
       f: (Long, Array[Byte], String) => Unit
   ): Long = {
-    val ps = connection.prepareStatement(highestSequenceNrAndReplayedSql)
+    val ps = Jdbc.prepare(connection, highestSequenceNrAndReplayedSql)
     try {
       val next = setHighestParameters(ps, persistenceId)
       setMessagesParameters(ps, next, persistenceId, fromSequenceNr, Long.MaxValue, limit)
@@ -226,7 +226,7 @@ final class JournalStatements(
       toSequenceNr: Long,
       limit: Long
   )(readRow: ResultSet => Unit): Int = {
-    val ps = connection.prepareStatement(sql)
+    val ps = Jdbc.prepare(connection, sql)
     try {
       setMessagesParameters(ps, 1, persistenceId, fromSequenceNr, toSequenceNr, limit)
       readRows(ps.executeQuery())(readRow)
@@ -289,7 +289,7 @@ final class JournalStatements(
     }
 
   private def execute(connection: Connection, sql: Sql)(setParameters: PreparedStatement => Unit): Unit = {
-    val ps = connection.prepareStatement(sql)
+    val ps = Jdbc.prepare(connection, sql)
     try {
       setParameters(ps)
       // execute rather than executeUpdate: a multi-statement text reports one count per statement

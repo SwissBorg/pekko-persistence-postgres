@@ -1,6 +1,6 @@
 package org.apache.pekko.persistence.postgres.db
 
-import java.sql.{Connection, PreparedStatement, ResultSet}
+import java.sql.{Connection, PreparedStatement, ResultSet, Statement}
 
 /** Runs a statement synchronously on a JDBC connection, without an effect runtime: its SQL text (an [[Sql]]), a
   * function setting its parameters on the prepared statement and, for a query, a function reading the current row of
@@ -21,12 +21,20 @@ import java.sql.{Connection, PreparedStatement, ResultSet}
   */
 object Jdbc {
 
+  /** Prepares `sql` on `connection`. With [[executeText]], the only place the plugin hands a statement's text to JDBC,
+    * which takes any `String`: a test checks that no other code of the plugin does, so that every text is an [[Sql]].
+    */
+  def prepare(connection: Connection, sql: Sql): PreparedStatement = connection.prepareStatement(sql)
+
+  /** Runs `sql`, one statement or several, without parameters (the partitions' DDL), on `statement`. */
+  def executeText(statement: Statement, sql: Sql): Unit = statement.execute(sql): Unit
+
   /** Sets no parameter: for a statement that has none. */
   val NoParameters: PreparedStatement => Unit = _ => ()
 
   /** Runs a statement that returns no rows (an update), returns the number of rows changed. */
   def execute(connection: Connection, sql: Sql)(setParameters: PreparedStatement => Unit): Int = {
-    val ps = connection.prepareStatement(sql)
+    val ps = prepare(connection, sql)
     try {
       setParameters(ps)
       ps.executeUpdate()
@@ -37,7 +45,7 @@ object Jdbc {
   def query[A](connection: Connection, sql: Sql)(setParameters: PreparedStatement => Unit)(
       readRow: ResultSet => A
   ): Vector[A] = {
-    val ps = connection.prepareStatement(sql)
+    val ps = prepare(connection, sql)
     try {
       setParameters(ps)
       val rs = ps.executeQuery()
@@ -53,7 +61,7 @@ object Jdbc {
   def option[A](connection: Connection, sql: Sql)(setParameters: PreparedStatement => Unit)(
       readRow: ResultSet => A
   ): Option[A] = {
-    val ps = connection.prepareStatement(sql)
+    val ps = prepare(connection, sql)
     try {
       setParameters(ps)
       val rs = ps.executeQuery()

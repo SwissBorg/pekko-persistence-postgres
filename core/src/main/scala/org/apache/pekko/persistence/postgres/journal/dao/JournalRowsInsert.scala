@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres
 package journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
-import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql}
+import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, sql}
 
 import java.sql.Connection
@@ -104,7 +104,7 @@ final private[dao] class JournalRowsInsert(
 
   // Inserts the next `count` rows with one statement; returns the highest ordering it returned, -1 if none
   private def insertStatement(connection: Connection, rows: Iterator[JournalRow], count: Int): Long = {
-    val ps = connection.prepareStatement(statement(count))
+    val ps = Jdbc.prepare(connection, statement(count))
     try {
       val parameters = JournalStatements.driverStatement(ps)
       var index = 1
