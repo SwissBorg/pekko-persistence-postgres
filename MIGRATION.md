@@ -126,7 +126,6 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 | `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
 | `db.max-pinned-connection-lifetime` | 5 min, at most half of `maxLifetime` | a pinned connection is replaced after that long |
 | `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |
-| `postgres-journal.replay-prefetch` | off | the first replay batch is read with the highest sequence number; measure it on your journal first (see `reference.conf`) |
 
 ### Connections and threads
 
@@ -143,8 +142,6 @@ action. The plugin now owns its threads, which borrow a connection for each batc
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
   read journal's queries. Started on demand. Replayed events and read journal rows are deserialized on the reader
   thread that read them, and a replay's event adapters run there too (0.9.x deserialized on the stream's dispatcher).
-  With `replay-prefetch` on, the first replay batch is deserialized where Pekko asks for the replay instead: on the
-  journal actor's dispatcher, a single pinned thread by default, so a burst of recoveries delays its persists.
 - With `db.pin-connections = on`, a pinned connection skips the pool's validity check on borrow (one round trip once a
   connection sat idle more than 500 ms). An idle thread checks its connection every `connection-keepalive-interval`,
   off the critical path, and a connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool
@@ -356,7 +353,7 @@ API changes for code extending the plugin's DAOs:
   `JournalStatements` classes hold `Sql` values (an `Sql` is a `String` for its readers).
 - Added, with default implementations: `TagIdResolver.cachedIdsFor` and
   `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached).
-- Added: `JournalDaoWithReplay` (`replayMessages`, `highestSequenceNrBeforeReplay`),
+- Added: `JournalDaoWithReplay` (`replayMessages`),
   `BaseByteArrayJournalDao.statements` (`JournalStatements`) and the protected `minOrderingFromMetadata` and
   `deserializeReplayed`, `ByteArrayJournalSerializer.deserializeReplayed`, `Metadata.fromText`. The classes the
   plugin's own DAOs write with (`JournalRowsInsert`, `JournalWriteJob`, `JournalRowsWriter`) are internal to the

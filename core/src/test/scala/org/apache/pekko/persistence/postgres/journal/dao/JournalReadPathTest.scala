@@ -105,62 +105,12 @@ class JournalReadPathTest
     calls.asScala.toList shouldBe List(1L, 2L, 3L)
   }
 
-  // A recovery: the highest sequence number, read with the first batch, then the replay
-  private def recover(pid: String, from: Long, to: Long, max: Long): (Long, List[Long]) = {
-    val highest = dao.highestSequenceNrBeforeReplay(pid, math.max(0L, from - 1)).futureValue
-    (highest, replay(pid, from, to, max))
-  }
-
-  "A recovery" should "replay from the first batch read with the highest sequence number, then the next batches" in {
-    val pid = writeEvents(10)
-    recover(pid, 1, Long.MaxValue, Long.MaxValue) shouldBe ((10L, (1L to 10L).toList))
-    recover(pid, 0, Long.MaxValue, Long.MaxValue) shouldBe ((10L, (1L to 10L).toList))
-    recover(pid, 3, Long.MaxValue, Long.MaxValue) shouldBe ((10L, (3L to 10L).toList))
-    recover(pid, 9, Long.MaxValue, Long.MaxValue) shouldBe ((10L, List(9L, 10L)))
-    recover(pid, 1, 2, Long.MaxValue) shouldBe ((10L, List(1L, 2L)))
-    recover(pid, 1, 3, Long.MaxValue) shouldBe ((10L, List(1L, 2L, 3L)))
-    recover(pid, 1, 5, Long.MaxValue) shouldBe ((10L, (1L to 5L).toList))
-    recover(pid, 1, Long.MaxValue, 2) shouldBe ((10L, List(1L, 2L)))
-    recover(pid, 1, Long.MaxValue, 5) shouldBe ((10L, (1L to 5L).toList))
-    recover(pid, 11, Long.MaxValue, Long.MaxValue) shouldBe ((10L, Nil))
-    recover("no-such-pid", 1, Long.MaxValue, Long.MaxValue) shouldBe ((0L, Nil))
-  }
-
-  it should "not replay from a batch read before later writes" in {
-    val pid = writeEvents(2)
-    // a recovery that replays nothing (Recovery.none): the batch read with the highest sequence number stays unused
-    dao.highestSequenceNrBeforeReplay(pid, 0).futureValue shouldBe 2L
-    val more = (3 to 5).map(seqNr => AtomicWrite(PersistentRepr(s"e$seqNr", seqNr.toLong, pid)))
-    dao.asyncWriteMessages(more).futureValue shouldBe Nil
-    recover(pid, 1, Long.MaxValue, Long.MaxValue) shouldBe ((5L, (1L to 5L).toList))
-    // nor from one read for a replay from another sequence number
-    dao.highestSequenceNrBeforeReplay(pid, 0).futureValue shouldBe 5L
-    replay(pid, 2, Long.MaxValue, Long.MaxValue) shouldBe (2L to 5L).toList
-    // nor from one read before a deletion
-    dao.highestSequenceNrBeforeReplay(pid, 0).futureValue shouldBe 5L
-    dao.delete(pid, 2).futureValue
-    recover(pid, 1, Long.MaxValue, Long.MaxValue) shouldBe ((5L, (3L to 5L).toList))
-  }
-
-  it should "fail with the first error of the callback in the first batch, and not call it again" in {
-    val pid = writeEvents(10)
-    dao.highestSequenceNrBeforeReplay(pid, 0).futureValue shouldBe 10L
-    val calls = new ConcurrentLinkedQueue[Long]()
-    val failure = new IllegalStateException("boom")
-    val replayed = dao.replayMessages(pid, 1, Long.MaxValue, Long.MaxValue) { repr =>
-      calls.add(repr.sequenceNr)
-      if (repr.sequenceNr == 2L) throw failure
-    }
-    replayed.failed.futureValue shouldBe failure
-    calls.asScala.toList shouldBe List(1L, 2L)
-  }
-
-  it should "serve many recoveries at once" in {
+  "Recoveries" should "be served many at once" in {
     val pids = (1 to 100).map(_ => writeEvents(4)).toVector
     (1 to 5).foreach { _ =>
       val recovered = pids.map { pid =>
         dao
-          .highestSequenceNrBeforeReplay(pid, 0)
+          .highestSequenceNr(pid, 0)
           .flatMap { highest =>
             val replayed = new ConcurrentLinkedQueue[Long]()
             dao.replayMessages(pid, 1, highest, Long.MaxValue)(repr => replayed.add(repr.sequenceNr): Unit).map { _ =>
@@ -206,39 +156,6 @@ class JournalReadPathTest
     TestDataSources.queryLongs(
       s"select unnest(tags) from journal where persistence_id = '$pid' and sequence_number = 2"
     ) shouldBe List(7L, 8L)
-  }
-
-  "A recovery that replays nothing" should "read the highest sequence number alone" in {
-    // Regression: Recovery.none read a whole replay batch, payloads included, with the highest sequence number
-    val pid = writeEvents(5)
-    val kept = dao.prefetchedBatches
-    dao.highestSequenceNrBeforeReplay(pid, 0, maxPrefetch = 0).futureValue shouldBe 5L
-    dao.prefetchedBatches shouldBe kept
-    // a recovery bounded below the batch size reads no more than it replays
-    dao.highestSequenceNrBeforeReplay(pid, 0, maxPrefetch = 2).futureValue shouldBe 5L
-    dao.prefetchedBatches shouldBe kept + 1
-    replay(pid, 1, 2, Long.MaxValue) shouldBe List(1L, 2L)
-    dao.prefetchedBatches shouldBe kept
-    // and the batch, even shorter than the replay asks, is followed by the rest
-    dao.highestSequenceNrBeforeReplay(pid, 0, maxPrefetch = 2).futureValue shouldBe 5L
-    replay(pid, 1, Long.MaxValue, Long.MaxValue) shouldBe (1L to 5L).toList
-  }
-
-  "The journal" should "tell the DAO how many events of the replay to read with the highest sequence number" in {
-    import org.apache.pekko.persistence.JournalProtocol.ReplayMessages
-    import org.apache.pekko.persistence.postgres.journal.PostgresAsyncWriteJournal.maxPrefetch
-    def request(from: Long, to: Long, max: Long) = ReplayMessages(from, to, max, "pid", null)
-    // Recovery.none: a replay up to 0
-    maxPrefetch(request(1, 0, Long.MaxValue), "pid", 0) shouldBe 0L
-    maxPrefetch(request(1, Long.MaxValue, 0), "pid", 0) shouldBe 0L
-    maxPrefetch(request(1, Long.MaxValue, Long.MaxValue), "pid", 0) shouldBe Long.MaxValue
-    maxPrefetch(request(1, 10, Long.MaxValue), "pid", 0) shouldBe 10L
-    maxPrefetch(request(6, 10, Long.MaxValue), "pid", 5) shouldBe 5L
-    maxPrefetch(request(6, 10, 3), "pid", 5) shouldBe 3L
-    maxPrefetch(request(11, 10, Long.MaxValue), "pid", 10) shouldBe 0L
-    // no request, or another persistence id's: unknown
-    maxPrefetch(null, "pid", 0) shouldBe Long.MaxValue
-    maxPrefetch(request(1, 0, Long.MaxValue), "other", 0) shouldBe Long.MaxValue
   }
 
   "A replay" should "fail rather than never complete when the database closes between two batches" in {

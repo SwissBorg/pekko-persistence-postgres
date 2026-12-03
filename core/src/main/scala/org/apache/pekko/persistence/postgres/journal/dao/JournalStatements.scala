@@ -147,30 +147,6 @@ final class JournalStatements(
     } finally ps.close()
   }
 
-  /** The highest sequence number statement followed by the replayed messages one: sent together, they take one round
-    * trip.
-    */
-  val highestSequenceNrAndReplayedSql: Sql = sql"$highestSql;\n$replayedSql"
-
-  /** The highest sequence number of a persistence id, as [[highestSequenceNr]], and, in the same round trip, the first
-    * `limit` events from `fromSequenceNr` on as [[foreachReplayed]] reads them (handed to `f`): the start of the replay
-    * that follows the highest sequence number in a recovery.
-    */
-  def highestSequenceNrAndReplayed(connection: Connection, persistenceId: String, fromSequenceNr: Long, limit: Long)(
-      f: (Long, Array[Byte], String) => Unit
-  ): Long = {
-    val ps = Jdbc.prepare(connection, highestSequenceNrAndReplayedSql)
-    try {
-      val next = setHighestParameters(ps, persistenceId)
-      setMessagesParameters(ps, next, persistenceId, fromSequenceNr, Long.MaxValue, limit)
-      ps.execute()
-      val highest = readHighest(ps.getResultSet)
-      if (!ps.getMoreResults()) throw new IllegalStateException(s"No result for: $replayedSql")
-      readRows(ps.getResultSet)(replayedRow(f))
-      highest
-    } finally ps.close()
-  }
-
   // Sets the parameters of the highest sequence number statement; returns the index of the next parameter
   private def setHighestParameters(ps: PreparedStatement, persistenceId: String): Int = {
     ps.setString(1, persistenceId)

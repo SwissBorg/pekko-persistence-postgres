@@ -174,83 +174,6 @@ trait BaseByteArrayJournalDao
   override def highestSequenceNr(persistenceId: String, fromSequenceNr: Long): Future[Long] =
     database.readers.run(connection => statements.highestSequenceNr(connection, persistenceId))
 
-  // The first batch of the replay expected after a highestSequenceNrBeforeReplay, by persistence id, and the bytes
-  // of the payloads they hold
-  private val prefetched = new ConcurrentHashMap[String, PrefetchedBatch]()
-  private val prefetchedBytes = new AtomicLong(0L)
-  private val prefetchIds = new AtomicLong(0L)
-
-  /** Reads the highest sequence number and, in the same round trip, the first batch of the replay that follows in a
-    * recovery (the events from `fromSequenceNr + 1`, at most `replayBatchSize` and at most `maxPrefetch`), which
-    * [[replayMessages]] then starts from: a recovery takes one round trip fewer.
-    *
-    * The batch is kept for the next replay of the persistence id, which uses it only if it starts from the same
-    * sequence number; any other lookup of the persistence id replaces it. With `maxPrefetch` 0 (the journal knows that
-    * the recovery replays nothing, `Recovery.none` say), only the highest sequence number is read. A recovery that
-    * replays less than the batch leaves it unused: it is dropped after [[BaseByteArrayJournalDao.PrefetchTtl]], and no
-    * batch is kept while those kept hold more than [[BaseByteArrayJournalDao.MaxPrefetchedBytes]] of payloads.
-    */
-  override def highestSequenceNrBeforeReplay(
-      persistenceId: String,
-      fromSequenceNr: Long,
-      maxPrefetch: Long
-  ): Future[Long] = {
-    takePrefetched(persistenceId)
-    val limit = math.min(replayBatchSize.toLong, maxPrefetch)
-    if (
-      limit <= 0L || fromSequenceNr >= Long.MaxValue - 1 ||
-      prefetchedBytes.get() >= BaseByteArrayJournalDao.MaxPrefetchedBytes
-    ) highestSequenceNr(persistenceId, fromSequenceNr)
-    else {
-      val from = math.max(1L, fromSequenceNr + 1)
-      database.readers.run { connection =>
-        val batch = new PrefetchedBatch(from, limit.toInt)
-        val highest = statements.highestSequenceNrAndReplayed(connection, persistenceId, from, limit)(batch.add)
-        keepPrefetched(persistenceId, batch)
-        highest
-      }
-    }
-  }
-
-  /** The number of first batches kept for their replays. */
-  private[dao] def prefetchedBatches: Int = prefetched.size
-
-  private def keepPrefetched(persistenceId: String, batch: PrefetchedBatch): Unit =
-    if (batch.count == 0) {
-      // Even an empty batch replaces the one kept: a replay must never start from an older one
-      takePrefetched(persistenceId)
-      ()
-    } else {
-      val id = prefetchIds.incrementAndGet()
-      batch.id = id
-      prefetchedBytes.addAndGet(batch.bytes)
-      val previous = prefetched.put(persistenceId, batch)
-      if (previous ne null) prefetchedBytes.addAndGet(-previous.bytes)
-      // The task holds the id, not the batch: a batch taken by its replay is not kept alive until the task runs
-      mat.scheduleOnce(
-        BaseByteArrayJournalDao.PrefetchTtl,
-        () => {
-          prefetched.computeIfPresent(
-            persistenceId,
-            (_, kept) =>
-              if (kept.id != id) kept
-              else {
-                prefetchedBytes.addAndGet(-kept.bytes)
-                null
-              }
-          )
-          ()
-        }
-      )
-      ()
-    }
-
-  private def takePrefetched(persistenceId: String): PrefetchedBatch = {
-    val batch = prefetched.remove(persistenceId)
-    if (batch ne null) prefetchedBytes.addAndGet(-batch.bytes)
-    batch
-  }
-
   /** Deserializes an event read by a replay (see [[JournalStatements.replayedMessagesSql]]): the default reads it as
     * the journal's own serializer writes it.
     */
@@ -276,40 +199,8 @@ trait BaseByteArrayJournalDao
       recoveryCallback: PersistentRepr => Unit
   ): Future[Unit] = {
     val from = math.max(1L, fromSequenceNr)
-    val batch = takePrefetched(persistenceId)
     if (max <= 0L || from > toSequenceNr) Future.unit
-    else if ((batch ne null) && batch.fromSequenceNr == from)
-      replayPrefetched(persistenceId, batch, toSequenceNr, max, recoveryCallback)
     else new Replay(persistenceId, from, toSequenceNr, max, recoveryCallback).start()
-  }
-
-  // Replays the prefetched batch on the calling thread, then the rest from the reader threads
-  private def replayPrefetched(
-      persistenceId: String,
-      batch: PrefetchedBatch,
-      toSequenceNr: Long,
-      max: Long,
-      callback: PersistentRepr => Unit
-  ): Future[Unit] = {
-    var delivered = 0L
-    var last = batch.fromSequenceNr - 1
-    var i = 0
-    try {
-      while (i < batch.count && delivered < max && batch.sequenceNrs(i) <= toSequenceNr) {
-        val sequenceNr = batch.sequenceNrs(i)
-        deserializeReplayed(persistenceId, sequenceNr, batch.messages(i), batch.metadata(i)) match {
-          case Success(repr) => callback(repr)
-          case Failure(e)    => throw e
-        }
-        last = sequenceNr
-        delivered += 1
-        i += 1
-      }
-    } catch { case NonFatal(e) => return Future.failed(e) }
-    // A full batch, all delivered, may have more behind it
-    if (i == batch.count && batch.full && delivered < max && last < toSequenceNr)
-      new Replay(persistenceId, last + 1, toSequenceNr, max - delivered, callback).start()
-    else Future.unit
   }
 
   /** A replay: batches of at most `replayBatchSize` events, each read by one task on a reader thread, which
@@ -391,48 +282,6 @@ trait BaseByteArrayJournalDao
           }
       }
       .mapConcat(identity)
-}
-
-object BaseByteArrayJournalDao {
-
-  /** How long the first batch of a replay read with the highest sequence number is kept for that replay. */
-  val PrefetchTtl: FiniteDuration = FiniteDuration(5, java.util.concurrent.TimeUnit.SECONDS)
-
-  /** Above this many bytes of payloads in the first batches kept for their replays, no more are kept. */
-  val MaxPrefetchedBytes: Long = 32L * 1024 * 1024
-}
-
-/** The first batch of a replay, read with the highest sequence number of the persistence id: rows as a replay reads
-  * them (see [[JournalStatements.replayedMessagesSql]]), from `fromSequenceNr` on, at most `limit` of them.
-  */
-final private[dao] class PrefetchedBatch(val fromSequenceNr: Long, limit: Int) {
-  @volatile var id: Long = 0L
-  private var size = 0
-  private var payloadBytes = 0L
-  private var _sequenceNrs = new Array[Long](math.min(limit, 16))
-  private var _messages = new Array[Array[Byte]](_sequenceNrs.length)
-  private var _metadata = new Array[String](_sequenceNrs.length)
-
-  def add(sequenceNr: Long, message: Array[Byte], metadata: String): Unit = {
-    if (size == _sequenceNrs.length) {
-      val capacity = math.min(math.max(limit, 1), size * 2)
-      _sequenceNrs = java.util.Arrays.copyOf(_sequenceNrs, capacity)
-      _messages = java.util.Arrays.copyOf(_messages, capacity)
-      _metadata = java.util.Arrays.copyOf(_metadata, capacity)
-    }
-    _sequenceNrs(size) = sequenceNr
-    _messages(size) = message
-    _metadata(size) = metadata
-    payloadBytes += message.length
-    size += 1
-  }
-
-  def count: Int = size
-  def full: Boolean = size >= limit
-  def bytes: Long = payloadBytes
-  def sequenceNrs: Array[Long] = _sequenceNrs
-  def messages: Array[Array[Byte]] = _messages
-  def metadata: Array[String] = _metadata
 }
 
 trait BaseJournalDaoWithReadMessages extends JournalDaoWithReadMessages {

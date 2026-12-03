@@ -33,20 +33,6 @@ trait JournalDao extends JournalDaoWithReadMessages {
   */
 trait JournalDaoWithReplay extends JournalDao {
 
-  /** The highest sequence number of the persistence id, as [[highestSequenceNr]], read by a recovery before it replays
-    * the events from `fromSequenceNr + 1` with [[replayMessages]]. An implementation may read the first of those events
-    * in the same round trip, for the replay to start from: the default reads the highest sequence number alone.
-    *
-    * @param maxPrefetch
-    *   the most events the replay can use (`Long.MaxValue` when unknown): 0 when the recovery replays nothing
-    */
-  def highestSequenceNrBeforeReplay(
-      persistenceId: String,
-      fromSequenceNr: Long,
-      maxPrefetch: Long = Long.MaxValue
-  ): Future[Long] =
-    highestSequenceNr(persistenceId, fromSequenceNr)
-
   /** Calls `recoveryCallback` with each event of the persistence id that is not deleted, with a sequence number from
     * `fromSequenceNr` to `toSequenceNr` (both included), in sequence number order, at most `max` of them, one after the
     * other (never concurrently), on a thread of the DAO's choosing. The future completes after the last call, or fails

@@ -10,7 +10,6 @@ import org.apache.pekko.Done
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
 import org.apache.pekko.pattern.pipe
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
-import org.apache.pekko.persistence.JournalProtocol.ReplayMessages
 import org.apache.pekko.persistence.journal.AsyncWriteJournal
 import org.apache.pekko.persistence.postgres.config.JournalConfig
 import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
@@ -36,19 +35,6 @@ object PostgresAsyncWriteJournal {
     * will be skipped and the old tags remain unchanged.
     */
   final case class InPlaceUpdateEvent(persistenceId: String, seqNr: Long, write: AnyRef)
-
-  /** The most events of a replay worth reading with the highest sequence number of `persistenceId` from
-    * `fromSequenceNr`: as many as `replay` (the ReplayMessages being handled, if any) can deliver from
-    * `fromSequenceNr + 1`, 0 when it delivers none (`Recovery.none`: a replay up to sequence number 0), and
-    * `Long.MaxValue` when unknown.
-    */
-  private[journal] def maxPrefetch(replay: ReplayMessages, persistenceId: String, fromSequenceNr: Long): Long =
-    if ((replay eq null) || replay.persistenceId != persistenceId) Long.MaxValue
-    else {
-      val from = math.max(1L, fromSequenceNr + 1)
-      if (replay.max <= 0L || replay.toSequenceNr < from) 0L
-      else math.min(replay.max, replay.toSequenceNr - from + 1)
-    }
 }
 
 class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
@@ -83,11 +69,6 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
         )
     }
 
-  /** Whether a recovery reads the first batch of its replay with the highest sequence number (`replay-prefetch`, off by
-    * default).
-    */
-  private val replayPrefetch: Boolean = config.asBoolean("replay-prefetch", default = false)
-
   // readHighestSequence must be performed after pending write for a persistenceId
   // when the persistent actor is restarted.
   private val writeInProgress: JMap[String, Future[_]] = new JHMap
@@ -115,27 +96,8 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
   override def asyncDeleteMessagesTo(persistenceId: String, toSequenceNr: Long): Future[Unit] =
     journalDao.delete(persistenceId, toSequenceNr)
 
-  // The ReplayMessages Pekko is handling, while it handles it: it reads the highest sequence number before replaying,
-  // on this thread, and the bounds of the replay tell how many events of it are worth reading ahead
-  private var replayRequest: ReplayMessages = _
-
-  override protected[pekko] def aroundReceive(receive: Receive, msg: Any): Unit = msg match {
-    case replay: ReplayMessages =>
-      replayRequest = replay
-      try super.aroundReceive(receive, msg)
-      finally replayRequest = null
-    case _ => super.aroundReceive(receive, msg)
-  }
-
   override def asyncReadHighestSequenceNr(persistenceId: String, fromSequenceNr: Long): Future[Long] = {
-    // Pekko reads the highest sequence number when it starts a recovery, before it replays the events from
-    // fromSequenceNr + 1: a DAO that replays itself may read the first of them in the same round trip
-    val maxPrefetch = PostgresAsyncWriteJournal.maxPrefetch(replayRequest, persistenceId, fromSequenceNr)
-    def fetchHighestSeqNr() = journalDao match {
-      case dao: JournalDaoWithReplay if replayPrefetch =>
-        dao.highestSequenceNrBeforeReplay(persistenceId, fromSequenceNr, maxPrefetch)
-      case _ => journalDao.highestSequenceNr(persistenceId, fromSequenceNr)
-    }
+    def fetchHighestSeqNr() = journalDao.highestSequenceNr(persistenceId, fromSequenceNr)
     writeInProgress.get(persistenceId) match {
       case null => fetchHighestSeqNr()
       case f    =>
@@ -155,8 +117,7 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
   ): Future[Unit] =
     journalDao match {
       case dao: JournalDaoWithReplay =>
-        // The DAO calls back as it reads the events (on its reader threads, or here for a batch read with the highest
-        // sequence number): no stream to materialize
+        // The DAO calls back as it reads the events, on its reader threads: no stream to materialize
         dao.replayMessages(persistenceId, fromSequenceNr, toSequenceNr, max)(recoveryCallback)
       case _ =>
         journalDao
