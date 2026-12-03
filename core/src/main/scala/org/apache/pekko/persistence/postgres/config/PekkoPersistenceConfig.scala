@@ -117,18 +117,25 @@ class BaseByteArrayJournalDaoConfig(config: Config) {
     * persistence id, widest last: see `replayPartitionWindows` in reference.conf. Empty: replays read every partition
     * from the persistence id's first event, as 0.9.x did.
     */
-  val replayPartitionWindows: Vector[Int] =
-    if (config.hasPath("replayPartitionWindows"))
-      config.getIntList("replayPartitionWindows").asScala.map(_.intValue).toVector
-    else Vector(2, 16)
-  require(
-    replayPartitionWindows.forall(_ > 0) && replayPartitionWindows.zip(replayPartitionWindows.drop(1)).forall(_ < _),
-    s"replayPartitionWindows must be positive and increasing, not ${replayPartitionWindows.mkString("[", ", ", "]")}"
-  )
+  val replayPartitionWindows: Vector[Int] = PartitionWindows(config, "replayPartitionWindows")
 
   override def toString: String =
     s"BaseByteArrayJournalDaoConfig($bufferSize,$batchSize,$replayBatchSize,$parallelism,$logicalDelete," +
       s"${replayPartitionWindows.mkString("[", ",", "]")})"
+}
+
+/** Reads a list of partition windows: positive and increasing, `[2, 16]` when the key is absent. */
+private[config] object PartitionWindows {
+  def apply(config: Config, key: String): Vector[Int] = {
+    val windows =
+      if (config.hasPath(key)) config.getIntList(key).asScala.map(_.intValue).toVector
+      else Vector(2, 16)
+    require(
+      windows.forall(_ > 0) && windows.zip(windows.drop(1)).forall(_ < _),
+      s"$key must be positive and increasing, not ${windows.mkString("[", ", ", "]")}"
+    )
+    windows
+  }
 }
 
 class ReadJournalPluginConfig(config: Config) {
@@ -202,7 +209,16 @@ class ReadJournalConfig(config: Config) {
   val addShutdownHook: Boolean = config.asBoolean("add-shutdown-hook", true)
   val includeDeleted: Boolean = config.as[Boolean]("includeLogicallyDeleted", true)
   val useJournalMetadata: Boolean = config.asBoolean(ConfigKeys.useJournalMetadata, false)
+  // Only the size, for the partition windows: the read journal creates no partition
+  val partitionsConfig = new JournalPartitionsConfiguration(config)
+
+  /** The windows a query of the events of a persistence id reads first with the partitioned layout, in partitions back
+    * from the last event of the persistence id, widest last: see `partition-windows` in reference.conf. Empty: the
+    * queries read every partition from the persistence id's first event, as 0.9.x did.
+    */
+  val partitionWindows: Vector[Int] = PartitionWindows(config, "partition-windows")
 
   override def toString: String =
-    s"ReadJournalConfig($journalTableConfiguration,$journalMetadataTableConfiguration,$pluginConfig,$refreshInterval,$maxBufferSize,$addShutdownHook,$includeDeleted,$useJournalMetadata)"
+    s"ReadJournalConfig($journalTableConfiguration,$journalMetadataTableConfiguration,$pluginConfig,$refreshInterval,$maxBufferSize,$addShutdownHook,$includeDeleted,$useJournalMetadata,$partitionsConfig,${partitionWindows
+        .mkString("[", ",", "]")})"
 }

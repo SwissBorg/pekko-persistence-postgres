@@ -21,7 +21,9 @@ import java.util.concurrent.atomic.AtomicInteger
 object PartitionedReadJournalDaoTest {
   val configOverrides: Map[String, ConfigValue] = Map(
     "postgres-read-journal.dao" -> ConfigValueFactory.fromAnyRef(classOf[PartitionedReadJournalDao].getName),
-    "postgres-read-journal.use-journal-metadata" -> ConfigValueFactory.fromAnyRef(true)
+    "postgres-read-journal.use-journal-metadata" -> ConfigValueFactory.fromAnyRef(true),
+    // The queries without partition windows (PartitionedReadWindowTest covers them)
+    "postgres-read-journal.partition-windows" -> ConfigValueFactory.fromIterable(java.util.List.of())
   )
 }
 

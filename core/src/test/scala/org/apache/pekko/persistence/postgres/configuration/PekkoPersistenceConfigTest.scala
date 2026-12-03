@@ -182,6 +182,23 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
   }
 
+  it should "parse the read journal's partition windows, and refuse windows that are not positive and increasing" in {
+    def windows(value: String) =
+      new ReadJournalConfig(ConfigFactory.parseString(s"partition-windows = $value")).partitionWindows
+    windows("[1, 4, 32]") shouldBe Vector(1, 4, 32)
+    windows("[]") shouldBe Vector.empty
+    an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
+    an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
+  }
+
+  it should "take the read journal's partition size from the journal's in reference.conf" in {
+    val loaded = ConfigFactory
+      .parseString("postgres-journal.tables.journal.partitions.size = 5000")
+      .withFallback(ConfigFactory.defaultReferenceUnresolved())
+      .resolve()
+    new ReadJournalConfig(loaded.getConfig("postgres-read-journal")).partitionsConfig.size shouldBe 5000
+  }
+
   it should "parse SnapshotConfig" in {
     val cfg = new SnapshotConfig(ConfigFactory.empty)
     val databaseSettings = DatabaseSettings(ConfigFactory.empty)
@@ -212,6 +229,8 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.pluginConfig.dao shouldBe "org.apache.pekko.persistence.postgres.query.dao.FlatReadJournalDao"
     cfg.refreshInterval shouldBe 1.second
     cfg.maxBufferSize shouldBe 500
+    cfg.partitionWindows shouldBe Vector(2, 16)
+    cfg.partitionsConfig.size shouldBe 10000000
 
     cfg.journalTableConfiguration.tableName shouldBe "journal"
     cfg.journalTableConfiguration.schemaName shouldBe None

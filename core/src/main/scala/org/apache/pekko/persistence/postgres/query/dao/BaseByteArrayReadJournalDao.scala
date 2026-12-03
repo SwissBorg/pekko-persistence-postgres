@@ -32,6 +32,8 @@ import scala.util.{Failure, Success, Try}
   * stream.
   */
 trait BaseByteArrayReadJournalDao extends ReadJournalDao {
+  import BaseByteArrayReadJournalDao.*
+
   def database: PostgresDatabase
   def queries: ReadJournalQueries
   def serializer: FlowPersistentReprSerializer[JournalRow]
@@ -108,7 +110,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       max: Long
   ): Source[Try[(PersistentRepr, Long)], NotUsed] =
     Source
-      .lazyFuture(() => readMessagesBatch(persistenceId, fromSequenceNr, toSequenceNr, max, None))
+      .lazyFuture(() => readMessagesBatch(persistenceId, fromSequenceNr, toSequenceNr, max, Position.Start))
       .mapConcat(_._1)
 
   /** The events of a persistence id, `batchSize` at a time: one query per batch, as many as needed, then (with a
@@ -122,33 +124,31 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       refreshInterval: Option[(FiniteDuration, Scheduler)]
   ): Source[Try[(PersistentRepr, Long)], NotUsed] = {
     import FlowControl.*
-    // The state between batches: next sequence number, what to do next, the lowest ordering of the persistence id
-    // once known (see `lookupMinOrdering`)
-    type State = (Long, FlowControl, Option[Long])
+    // The state between batches: next sequence number, what to do next, where the batches read (see Position)
+    type State = (Long, FlowControl, Position)
     Source
-      .unfoldAsync[State, Seq[Try[(PersistentRepr, Long)]]]((math.max(1L, fromSequenceNr), Continue, None)) {
-        case (from, control, minOrdering) =>
+      .unfoldAsync[State, Seq[Try[(PersistentRepr, Long)]]]((math.max(1L, fromSequenceNr), Continue, Position.Start)) {
+        case (from, control, position) =>
           def retrieveNextBatch(): Future[Option[(State, Seq[Try[(PersistentRepr, Long)]])]] =
-            if (from > toSequenceNr) Future.successful(Some(((from, Stop, minOrdering), Nil)))
+            if (from > toSequenceNr) Future.successful(Some(((from, Stop, position), Nil)))
             else
-              readMessagesBatch(persistenceId, from, toSequenceNr, batchSize, minOrdering).map {
-                case (xs, knownMinOrdering) =>
-                  val hasMoreEvents = xs.size == batchSize
-                  // Events are ordered by sequence number, therefore the last one is the largest
-                  val lastSeqNrInBatch: Option[Long] = xs.lastOption match {
-                    case Some(Success((repr, _))) => Some(repr.sequenceNr)
-                    case Some(Failure(e))         => throw e // fail the returned Future
-                    case None                     => None
-                  }
-                  val hasLastEvent = lastSeqNrInBatch.exists(_ >= toSequenceNr)
-                  val nextControl: FlowControl =
-                    if (hasLastEvent) Stop
-                    else if (hasMoreEvents) Continue
-                    else if (refreshInterval.isEmpty) Stop
-                    else ContinueDelayed
-                  // Continue querying from the last sequence number (the events are ordered)
-                  val nextFrom = lastSeqNrInBatch.fold(from)(_ + 1)
-                  Some(((nextFrom, nextControl, knownMinOrdering), xs))
+              readMessagesBatch(persistenceId, from, toSequenceNr, batchSize, position).map { case (xs, nextPosition) =>
+                val hasMoreEvents = xs.size == batchSize
+                // Events are ordered by sequence number, therefore the last one is the largest
+                val lastSeqNrInBatch: Option[Long] = xs.lastOption match {
+                  case Some(Success((repr, _))) => Some(repr.sequenceNr)
+                  case Some(Failure(e))         => throw e // fail the returned Future
+                  case None                     => None
+                }
+                val hasLastEvent = lastSeqNrInBatch.exists(_ >= toSequenceNr)
+                val nextControl: FlowControl =
+                  if (hasLastEvent) Stop
+                  else if (hasMoreEvents) Continue
+                  else if (refreshInterval.isEmpty) Stop
+                  else ContinueDelayed
+                // Continue querying from the last sequence number (the events are ordered)
+                val nextFrom = lastSeqNrInBatch.fold(from)(_ + 1)
+                Some(((nextFrom, nextControl, nextPosition), xs))
               }(ExecutionContext.parasitic)
 
           control match {
@@ -162,20 +162,70 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       .mapConcat(identity)
   }
 
-  // One query on a reader: the events, and the lowest ordering of the persistence id if it is known
+  /** One batch of the events of a persistence id on a reader, and where the next batch reads.
+    *
+    * With partition windows, the batch first reads the window of [[Position.window]] (see [[readWindow]]), and only
+    * delivers the events that follow the last one delivered without a gap: those are the first events the query without
+    * window would return, as a persistence id's sequence numbers are unique. It stops there when the batch is full, or
+    * when the next sequence number is beyond the persistence id's highest one (read in the same statement, so above
+    * every event the statement could see) or `toSequenceNr`: no event is left out then. Otherwise (a gap, or fewer
+    * events than the highest sequence number promises) it reads on from the first missing event with the next window,
+    * then with the statement bounded by the persistence id's lowest ordering, which also crosses the persistence id's
+    * own gaps.
+    */
   private def readMessagesBatch(
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
       max: Long,
-      minOrdering: Option[Long]
-  ): Future[(Seq[Try[(PersistentRepr, Long)]], Option[Long])] =
+      position: Position
+  ): Future[(Seq[Try[(PersistentRepr, Long)]], Position)] =
     readers.run { connection =>
-      val knownMinOrdering = minOrdering.orElse(lookupMinOrdering(connection, persistenceId))
-      (
-        deserialize(readMessages(connection, persistenceId, fromSequenceNr, toSequenceNr, max, knownMinOrdering)),
-        knownMinOrdering
-      )
+      val delivered = Vector.newBuilder[JournalRow]
+      var next = fromSequenceNr
+      var count = 0L
+      var window = position.window
+      var missedAt = position.missedAt
+      var minOrdering = position.minOrdering
+      var metadataRead = false
+      var complete = false
+      while (!complete && window < partitionWindows.size) {
+        metadataRead = true
+        readWindow(connection, persistenceId, next, toSequenceNr, max - count, partitionWindows(window)) match {
+          case None =>
+            // No journal metadata row: no window to read
+            window = partitionWindows.size
+          case Some(read) =>
+            minOrdering = Some(read.minOrdering)
+            val rows = read.rows.iterator
+            var contiguous = true
+            while (contiguous && rows.hasNext) {
+              val row = rows.next()
+              if (row.sequenceNumber == next) {
+                delivered += row
+                next += 1
+                count += 1
+              } else contiguous = false
+            }
+            complete = count == max || next > math.min(toSequenceNr, read.highestSequenceNr)
+            if (!complete) window += 1
+        }
+        if (!complete && missedAt.isEmpty) missedAt = Some(next)
+      }
+      if (!complete) {
+        val lowest = if (metadataRead) minOrdering else minOrdering.orElse(lookupMinOrdering(connection, persistenceId))
+        minOrdering = lowest
+        delivered ++= readMessages(connection, persistenceId, next, toSequenceNr, max - count, lowest)
+      }
+      val rows = delivered.result()
+      val nextFrom = rows.lastOption.fold(fromSequenceNr)(_.sequenceNumber + 1)
+      // Once the query has read past where the windows missed and caught up with the events (a batch that is not full),
+      // the next batches read with the first window again; until then they keep the window they reached, so that a
+      // query reading old events does not pay the windows' statements on every batch
+      val nextPosition =
+        if (rows.size < max && missedAt.exists(_ < nextFrom)) Position(minOrdering, 0, None)
+        else Position(minOrdering, window, missedAt)
+      (deserialize(rows), nextPosition)
     }
 
   // The events of a persistence id, bounded by its lowest ordering when it is known
@@ -239,6 +289,24 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     */
   protected[dao] def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] = None
 
+  /** The partition windows of the queries of the events of a persistence id, increasing (see [[readMessagesBatch]]);
+    * none by default.
+    */
+  protected def partitionWindows: Vector[Int] = Vector.empty
+
+  /** On a reader thread: the events of a persistence id in a window of the last `partitions` partitions of its events,
+    * by sequence number, at most `max`, with the persistence id's highest sequence number and lowest ordering from the
+    * same snapshot; None when the layout cannot tell them. Only called with [[partitionWindows]].
+    */
+  protected def readWindow(
+      connection: Connection,
+      persistenceId: String,
+      fromSequenceNr: Long,
+      toSequenceNr: Long,
+      max: Long,
+      partitions: Int
+  ): Option[WindowRead] = None
+
   override def journalSequence(offset: Long, limit: Long): Source[Long, NotUsed] =
     Source.lazyFuture(() => readOrderings(offset, limit)).mapConcat(identity)
 
@@ -272,4 +340,20 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
   private def deserialize(rows: Vector[JournalRow]): Vector[Try[(PersistentRepr, Long)]] =
     rows.map(serializer.deserialize)
+}
+
+object BaseByteArrayReadJournalDao {
+
+  /** The events of a persistence id in a partition window, and its highest sequence number and lowest ordering. */
+  final case class WindowRead(rows: Vector[JournalRow], highestSequenceNr: Long, minOrdering: Long)
+
+  /** Where the batches of a query of the events of a persistence id read: the persistence id's lowest ordering once
+    * known, the index of the partition window the next batch reads first (the number of windows: none), and the
+    * sequence number from which the windows missed events since they last read the first window.
+    */
+  final case class Position(minOrdering: Option[Long], window: Int, missedAt: Option[Long])
+
+  object Position {
+    val Start: Position = Position(None, 0, None)
+  }
 }

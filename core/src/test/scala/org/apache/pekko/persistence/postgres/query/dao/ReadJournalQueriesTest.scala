@@ -41,6 +41,20 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
       s"""select $rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? order by "sequence_number" limit ?"""
   }
 
+  it should "create SQL query for messagesInWindowQuery" in {
+    val config = readJournalConfig()
+    queries().messagesInWindowQuery(config.journalMetadataTableConfiguration) shouldBe
+      """select w."ordering", w."deleted", w."persistence_id", w."sequence_number", w."message", w."tags", w."metadata", """ +
+      """m."max_sequence_number", m."min_ordering" from (select "min_ordering", "max_ordering", "max_sequence_number" """ +
+      """from "journal_metadata" where "persistence_id" = ? limit 1) m left join lateral (select """ +
+      s"""$rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? """ +
+      """and "ordering" >= greatest(m."min_ordering", (m."max_ordering" / ? - ?) * ?) and "ordering" <= m."max_ordering" """ +
+      """order by "sequence_number" limit ?) w on true order by w."sequence_number""""
+    queries(includeDeleted = false).messagesInWindowQuery(config.journalMetadataTableConfiguration) should include(
+      """from "journal" where "deleted" = false and "persistence_id" = ? and"""
+    )
+  }
+
   it should "create SQL query for eventsByTag" in {
     queries().eventsByTag shouldBe
       // the ordering window in parentheses, as 0.9.x (Slick) wrote it: the statement keeps its pganalyze fingerprint
@@ -98,5 +112,22 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
     q.orderingByOrdering shouldBe
       """select "ord" from "my_schema"."my_journal" where "ord" > ? order by "ord" limit ?"""
     q.maxOrdering shouldBe """select max("ord") from "my_schema"."my_journal""""
+    val metadata = readJournalConfig("""
+        |tables.journalMetadata {
+        |  schemaName = "my_schema"
+        |  tableName = "my_metadata"
+        |  columnNames {
+        |    persistenceId = "m_pid"
+        |    maxSequenceNumber = "max_seq"
+        |    minOrdering = "min_ord"
+        |    maxOrdering = "max_ord"
+        |  }
+        |}""".stripMargin).journalMetadataTableConfiguration
+    q.messagesInWindowQuery(metadata) shouldBe
+      """select w."ord", w."del", w."pid", w."seq_nr", w."msg", w."my_tags", w."meta", m."max_seq", m."min_ord" from """ +
+      """(select "min_ord", "max_ord", "max_seq" from "my_schema"."my_metadata" where "m_pid" = ? limit 1) m left join """ +
+      s"""lateral (select $columns from "my_schema"."my_journal" where "pid" = ? and "seq_nr" >= ? and "seq_nr" <= ? """ +
+      """and "ord" >= greatest(m."min_ord", (m."max_ord" / ? - ?) * ?) and "ord" <= m."max_ord" order by "seq_nr" """ +
+      """limit ?) w on true order by w."seq_nr""""
   }
 }
