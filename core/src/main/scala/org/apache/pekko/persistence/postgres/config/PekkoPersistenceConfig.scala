@@ -9,6 +9,7 @@ import com.typesafe.config.Config
 import org.apache.pekko.persistence.postgres.util.ConfigOps.*
 
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 object ConfigKeys {
   val useSharedDb = "use-shared-db"
@@ -111,8 +112,23 @@ class BaseByteArrayJournalDaoConfig(config: Config) {
   val replayBatchSize: Int = config.asInt("replayBatchSize", 400)
   val parallelism: Int = config.asInt("parallelism", 8)
   val logicalDelete: Boolean = config.asBoolean("logicalDelete", default = true)
+
+  /** The windows a replay of the partitioned layout reads first, in partitions back from the last event of the
+    * persistence id, widest last: see `replayPartitionWindows` in reference.conf. Empty: replays read every partition
+    * from the persistence id's first event, as 0.9.x did.
+    */
+  val replayPartitionWindows: Vector[Int] =
+    if (config.hasPath("replayPartitionWindows"))
+      config.getIntList("replayPartitionWindows").asScala.map(_.intValue).toVector
+    else Vector(2, 16)
+  require(
+    replayPartitionWindows.forall(_ > 0) && replayPartitionWindows.zip(replayPartitionWindows.drop(1)).forall(_ < _),
+    s"replayPartitionWindows must be positive and increasing, not ${replayPartitionWindows.mkString("[", ", ", "]")}"
+  )
+
   override def toString: String =
-    s"BaseByteArrayJournalDaoConfig($bufferSize,$batchSize,$replayBatchSize,$parallelism,$logicalDelete)"
+    s"BaseByteArrayJournalDaoConfig($bufferSize,$batchSize,$replayBatchSize,$parallelism,$logicalDelete," +
+      s"${replayPartitionWindows.mkString("[", ",", "]")})"
 }
 
 class ReadJournalPluginConfig(config: Config) {

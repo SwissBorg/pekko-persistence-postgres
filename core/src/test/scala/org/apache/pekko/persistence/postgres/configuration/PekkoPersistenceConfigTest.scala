@@ -161,6 +161,7 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.journalTableConfiguration.columnNames.tags shouldBe "tags"
 
     cfg.daoConfig.logicalDelete shouldBe true
+    cfg.daoConfig.replayPartitionWindows shouldBe Vector(2, 16)
 
     cfg.tagsConfig.cacheTtl should equal(1.hour)
     cfg.tagsConfig.insertionRetryAttempts shouldBe 1
@@ -169,6 +170,16 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.tagsTableConfiguration.schemaName should not be defined
     cfg.tagsTableConfiguration.columnNames.id shouldBe "id"
     cfg.tagsTableConfiguration.columnNames.name shouldBe "name"
+  }
+
+  it should "parse the replay partition windows, and refuse windows that are not positive and increasing" in {
+    def windows(value: String) =
+      new JournalConfig(ConfigFactory.parseString(s"replayPartitionWindows = $value")).daoConfig.replayPartitionWindows
+    windows("[1, 4, 32]") shouldBe Vector(1, 4, 32)
+    windows("[]") shouldBe Vector.empty
+    an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
+    an[IllegalArgumentException] should be thrownBy windows("[4, 4]")
+    an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
   }
 
   it should "parse SnapshotConfig" in {

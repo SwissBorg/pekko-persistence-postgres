@@ -134,6 +134,7 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 | `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal |
 | `db.reader-threads` | 8 | most reader threads, started on demand |
 | `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |
+| `postgres-journal.replayPartitionWindows` | `[2, 16]` | partitioned layout with journal metadata: the windows of partitions a replay reads first, see below |
 
 ### Connections and threads
 
@@ -228,6 +229,18 @@ What to check:
   `PartitionedReadJournalDao` and `use-journal-metadata`) still look `min_ordering` up once per query and pass it as a
   parameter, and their statement bounded by it is now sent unnamed too: 0.9.x left the driver to prepare it on the
   server after 5 executions on a connection, and Postgres could then plan it generically and lock every partition.
+- Replays of the partitioned layout with journal metadata no longer read every partition from the persistence id's
+  first event. 0.9.x bounded `ordering` from below with the persistence id's `min_ordering`, so replaying the few
+  events after a snapshot read every partition written since the persistence id's first event: the older the
+  persistence id, the more partitions. A replay now first reads the last 2 partitions of the persistence id's events,
+  back from the partition of its `max_ordering` and up to it, then the last 16 if the events to replay do not all lie
+  there, then every partition from `min_ordering` as before (`replayPartitionWindows`, `[]` to replay as 0.9.x did).
+  The events delivered are the same: a replay only delivers the events that follow the last one delivered without a
+  gap in the sequence numbers, which are those the statement without window reads first, and reads on with the next
+  window from the first missing one. A persistence id whose `ordering` does not grow with the sequence number (0.9.x
+  wrote the batches of one persistence id in parallel) or whose sequence numbers have gaps (rejected writes, deleted
+  events) replays correctly, at the cost of one statement per window that misses. The read journal's events by
+  persistence id still read from `min_ordering`.
 - Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
   0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
   below it. Criteria without a lower bound behave and run as before: recovery (`SnapshotSelectionCriteria.Latest`)
@@ -267,6 +280,8 @@ Some change by design, to save round trips, and start new series:
   highest sequence number of the flat layouts with journal metadata is one `coalesce` statement;
 - with journal metadata, the partitioned layout's highest sequence number reads the journal metadata row (a series of
   its own, with the replays that look it up), then `max(sequence_number)` only without a row;
+- with journal metadata, a replay of the partitioned layout first runs the statement of its window of partitions, a
+  series of its own, and the `min_ordering` statement only for the replays that the windows miss;
 - the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads
   `pg_sequence_last_value`;
 - the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement;
