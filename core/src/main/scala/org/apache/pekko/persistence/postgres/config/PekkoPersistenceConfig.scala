@@ -197,6 +197,19 @@ case class JournalSequenceRetrievalConfig(
     askTimeout: FiniteDuration
 )
 
+object ReadJournalConfig {
+  private val PartitionSizeKey = "tables.journal.partitions.size"
+
+  /** The read journal's configuration with the partition size of the journal at `writePluginId` in `systemConfig` when
+    * it sets none itself: its partition windows then count in the partitions of the journal it reads.
+    */
+  def withWritePluginPartitionSize(config: Config, systemConfig: Config, writePluginId: String): Config = {
+    val writePluginPartitionSize = s"$writePluginId.$PartitionSizeKey"
+    if (config.hasPath(PartitionSizeKey) || !systemConfig.hasPath(writePluginPartitionSize)) config
+    else config.withValue(PartitionSizeKey, systemConfig.getValue(writePluginPartitionSize))
+  }
+}
+
 class ReadJournalConfig(config: Config) {
   val journalTableConfiguration = new JournalTableConfiguration(config)
   val journalMetadataTableConfiguration = new JournalMetadataTableConfiguration(config)
@@ -209,7 +222,8 @@ class ReadJournalConfig(config: Config) {
   val addShutdownHook: Boolean = config.asBoolean("add-shutdown-hook", true)
   val includeDeleted: Boolean = config.as[Boolean]("includeLogicallyDeleted", true)
   val useJournalMetadata: Boolean = config.asBoolean(ConfigKeys.useJournalMetadata, false)
-  // Only the size, for the partition windows: the read journal creates no partition
+  // Only the size, for the partition windows: the read journal creates no partition. The read journal plugin takes
+  // the size of its write plugin when its own configuration sets none (see ReadJournalConfig.withWritePluginPartitionSize)
   val partitionsConfig = new JournalPartitionsConfiguration(config)
 
   /** The windows a query of the events of a persistence id reads first with the partitioned layout, in partitions back

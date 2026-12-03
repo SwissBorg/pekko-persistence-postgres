@@ -136,7 +136,7 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 | `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |
 | `postgres-journal.replayPartitionWindows` | `[2, 16]` | partitioned layout with journal metadata: the windows of partitions a replay reads first, see below |
 | `postgres-read-journal.partition-windows` | `[2, 16]` | the same for the read journal's events by persistence id, see below |
-| `postgres-read-journal.tables.journal.partitions.size` | the journal's partition size | the partition size the read journal's windows count in |
+| `postgres-read-journal.tables.journal.partitions.size` | the `write-plugin`'s partition size | the partition size the read journal's windows count in |
 
 ### Connections and threads
 

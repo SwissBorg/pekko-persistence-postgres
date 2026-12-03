@@ -191,12 +191,27 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
   }
 
-  it should "take the read journal's partition size from the journal's in reference.conf" in {
-    val loaded = ConfigFactory
-      .parseString("postgres-journal.tables.journal.partitions.size = 5000")
-      .withFallback(ConfigFactory.defaultReferenceUnresolved())
-      .resolve()
-    new ReadJournalConfig(loaded.getConfig("postgres-read-journal")).partitionsConfig.size shouldBe 5000
+  it should "take the read journal's partition size from its write plugin when it sets none" in {
+    val system = ConfigFactory
+      .parseString("""
+          |my-journal.tables.journal.partitions.size = 5000
+          |postgres-read-journal.write-plugin = my-journal
+          |""".stripMargin)
+      .withFallback(ConfigFactory.load())
+    def partitionSize(readJournal: Config, writePluginId: String = "my-journal") =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(readJournal, system, writePluginId)
+      ).partitionsConfig.size
+    // the write plugin named, not postgres-journal
+    partitionSize(system.getConfig("postgres-read-journal")) shouldBe 5000
+    // its own size first
+    partitionSize(
+      ConfigFactory
+        .parseString("tables.journal.partitions.size = 300")
+        .withFallback(system.getConfig("postgres-read-journal"))
+    ) shouldBe 300
+    // a write plugin without the key: the default
+    partitionSize(system.getConfig("postgres-read-journal"), "unknown-journal") shouldBe 10000000
   }
 
   it should "parse SnapshotConfig" in {

@@ -11,6 +11,7 @@ import org.apache.pekko.persistence.postgres.query.scaladsl.PostgresReadJournal
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao}
 import org.apache.pekko.persistence.postgres.util.Schema
 import org.apache.pekko.persistence.postgres.util.Schema.SchemaType
+import org.apache.pekko.persistence.query.PersistenceQuery
 import org.apache.pekko.serialization.SerializationExtension
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
 import org.apache.pekko.stream.scaladsl.Sink
@@ -138,5 +139,15 @@ class PartitionedReadJournalDaoTest
       dao.messages(pid, 1, Long.MaxValue, 100).runWith(Sink.seq).futureValue.map(_.get._1.sequenceNr) shouldBe
         (1L to 10L)
     } finally if (database.allowShutdown) database.close()
+  }
+
+  it should "count its partition windows in the partitions of its write plugin" in withActorSystem { implicit system =>
+    // partitioned-journal.conf sets postgres-journal's partition size, not the read journal's
+    config.hasPath("postgres-read-journal.tables.journal.partitions.size") shouldBe false
+    val readJournal = PersistenceQuery(system).readJournalFor[PostgresReadJournal](PostgresReadJournal.Identifier)
+    readJournal.readJournalConfig.partitionsConfig.size shouldBe config.getInt(
+      "postgres-journal.tables.journal.partitions.size"
+    )
+    readJournal.readJournalConfig.partitionsConfig.size shouldBe 2000
   }
 }
