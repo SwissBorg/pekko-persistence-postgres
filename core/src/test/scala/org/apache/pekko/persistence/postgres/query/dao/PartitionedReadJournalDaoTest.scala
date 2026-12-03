@@ -6,14 +6,14 @@ import org.apache.pekko.persistence.PersistentRepr
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
 import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase, TestDataSources}
 import org.apache.pekko.persistence.postgres.journal.dao.ByteArrayJournalSerializer
-import org.apache.pekko.persistence.postgres.query.scaladsl.PostgresReadJournal
 import org.apache.pekko.persistence.postgres.query.{QueryTestSpec, TestJournalRows}
+import org.apache.pekko.persistence.postgres.query.scaladsl.PostgresReadJournal
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao}
 import org.apache.pekko.persistence.postgres.util.Schema
 import org.apache.pekko.persistence.postgres.util.Schema.SchemaType
 import org.apache.pekko.serialization.SerializationExtension
-import org.apache.pekko.stream.scaladsl.Sink
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
+import org.apache.pekko.stream.scaladsl.Sink
 
 import java.sql.Connection
 import java.util.concurrent.atomic.AtomicInteger

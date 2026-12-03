@@ -13,8 +13,8 @@ import scala.util.control.NonFatal
   * lookups, read journal queries), each on a pooled connection pinned to the thread while it is healthy (see
   * [[PinnedConnection]]).
   *
-  * Why pinned readers rather than borrowing from the pool for each read on a dedicated executor: a read that follows
-  * an idle period (an actor recovering, a read journal polling every second) would pay HikariCP's validity check on
+  * Why pinned readers rather than borrowing from the pool for each read on a dedicated executor: a read that follows an
+  * idle period (an actor recovering, a read journal polling every second) would pay HikariCP's validity check on
   * borrow, one round trip, for every connection idle for more than 500 ms; a pinned connection is kept valid by its
   * thread's keepalive, off the critical path. Back to back the two are equal.
   *
@@ -142,7 +142,7 @@ final class ReaderPool private[db] (
     }
   }
 
-  private final class Reader(index: Int) extends Runnable {
+  final private class Reader(index: Int) extends Runnable {
     private val pinned = new PinnedConnection(dataSource, pinning, s"$name-reader-$index")
 
     override def run(): Unit = {
@@ -231,7 +231,7 @@ private[db] object ReaderPool {
   // The pool of the reader thread running, if any
   private val CurrentPool = new ThreadLocal[ReaderPool]()
 
-  private final class Task[A](val read: Connection => A) {
+  final private class Task[A](val read: Connection => A) {
     val promise: Promise[A] = Promise[A]()
   }
 

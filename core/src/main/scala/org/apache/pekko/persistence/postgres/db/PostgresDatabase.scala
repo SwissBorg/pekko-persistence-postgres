@@ -9,8 +9,8 @@ import javax.naming.InitialContext
 import javax.sql.DataSource
 import scala.util.control.NonFatal
 
-/** A database the plugin runs its statements on: the `DataSource` a [[DatabaseProvider]] supplies, plus the threads
-  * the plugin owns on it, each pinning a connection of the pool while it is healthy:
+/** A database the plugin runs its statements on: the `DataSource` a [[DatabaseProvider]] supplies, plus the threads the
+  * plugin owns on it, each pinning a connection of the pool while it is healthy:
   *   - [[writerLanes]], the journal's writer lanes;
   *   - [[readers]], the reader threads.
   *
@@ -18,13 +18,13 @@ import scala.util.control.NonFatal
   * database (`use-shared-db`) share one instance, so its pool, lanes and readers.
   *
   * The lanes and readers together never pin more connections than the pool holds, so none of them can wait for a
-  * connection pinned by another: see [[pinsConnections]], [[writerLaneCount]] and [[readerThreadCount]]. That holds
-  * per instance: a provider must not wrap one pool in several instances (share one instance instead), or must size
-  * each one's threads with `writer-lanes` and `reader-threads` so that together they fit in the pool.
+  * connection pinned by another: see [[pinsConnections]], [[writerLaneCount]] and [[readerThreadCount]]. That holds per
+  * instance: a provider must not wrap one pool in several instances (share one instance instead), or must size each
+  * one's threads with `writer-lanes` and `reader-threads` so that together they fit in the pool.
   *
   * @param allowShutdown
-  *   whether the plugin that obtained the database closes it when it stops. A shared database is closed when the
-  *   actor system terminates instead.
+  *   whether the plugin that obtained the database closes it when it stops. A shared database is closed when the actor
+  *   system terminates instead.
   */
 final class PostgresDatabase private (
     val dataSource: DataSource,
@@ -64,11 +64,11 @@ final class PostgresDatabase private (
   val pinsConnections: Boolean = settings.pinConnections && poolSize.exists(_ >= 2)
 
   /** The number of writer lanes: `writer-lanes`, or by default a quarter of the pool, between 2 and 4 (1 for a pool of
-    * fewer than 4 connections). Each lane pins a connection, and a lane batches every write queued behind the one it
-    * is writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool stays available to
-    * the readers. A single lane would run one INSERT at a time: with 100 actors persisting at once on a pool of 5, two
-    * lanes took about 40% less time than one (journal perf specs, local database). When the lanes pin connections,
-    * they leave at least one to the readers.
+    * fewer than 4 connections). Each lane pins a connection, and a lane batches every write queued behind the one it is
+    * writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool stays available to the
+    * readers. A single lane would run one INSERT at a time: with 100 actors persisting at once on a pool of 5, two
+    * lanes took about 40% less time than one (journal perf specs, local database). When the lanes pin connections, they
+    * leave at least one to the readers.
     */
   val writerLaneCount: Int = {
     val default = math.max(1, math.max(math.min(2, maxPoolSize / 2), math.min(4, maxPoolSize / 4)))
@@ -85,12 +85,12 @@ final class PostgresDatabase private (
   }
 
   /** The most reader threads: `reader-threads`, or by default 8, and when the threads pin connections at most what the
-    * writer lanes leave of the pool, while they run (the lanes start with the journal; a database that never runs
-    * them, the snapshot store's own, say, gives its readers the whole pool). Readers start on demand, so an instance
-    * only pins as many connections as it had concurrent reads. Measured on bursts of recoveries (many persistent
-    * actors starting at once): with a network round trip of 1 ms, 8 readers recovered 500 actors about 30% faster than
-    * 0.9.x on a pool of 10 connections, where 4 readers were 25% slower; on a local database, 16 readers
-    * made 100 recoveries followed by their writes twice as slow as 4 or 8.
+    * writer lanes leave of the pool, while they run (the lanes start with the journal; a database that never runs them,
+    * the snapshot store's own, say, gives its readers the whole pool). Readers start on demand, so an instance only
+    * pins as many connections as it had concurrent reads. Measured on bursts of recoveries (many persistent actors
+    * starting at once): with a network round trip of 1 ms, 8 readers recovered 500 actors about 30% faster than 0.9.x
+    * on a pool of 10 connections, where 4 readers were 25% slower; on a local database, 16 readers made 100 recoveries
+    * followed by their writes twice as slow as 4 or 8.
     */
   def readerThreadCount: Int = readerThreadCount(withLanes = lanes ne null)
 

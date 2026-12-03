@@ -17,12 +17,15 @@ import scala.util.control.NonFatal
 /** The journal DAO of the nested partitions layout: a list partition per persistence id, itself range partitioned by
   * sequence number.
   *
-  * Writes go through the writer lanes like those of [[FlatJournalDao]]. Before inserting, the lane checks a cache of the
-  * partitions known to exist and creates the missing ones, on its own connection; with every partition cached, the
+  * Writes go through the writer lanes like those of [[FlatJournalDao]]. Before inserting, the lane checks a cache of
+  * the partitions known to exist and creates the missing ones, on its own connection; with every partition cached, the
   * write is the INSERT alone.
   */
-class NestedPartitionsJournalDao(database: PostgresDatabase, journalConfig: JournalConfig, serialization: Serialization)(
-    implicit
+class NestedPartitionsJournalDao(
+    database: PostgresDatabase,
+    journalConfig: JournalConfig,
+    serialization: Serialization
+)(implicit
     ec: ExecutionContext,
     mat: Materializer
 ) extends FlatJournalDao(database, journalConfig, serialization) {
@@ -39,7 +42,7 @@ class NestedPartitionsJournalDao(database: PostgresDatabase, journalConfig: Jour
 }
 
 /** The partitions of the nested partitions layout, and the cache of those known to exist. */
-private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: Logger) {
+final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: Logger) {
   private val journalTableCfg = journalConfig.journalTableConfiguration
   private val partitionSize: Long = journalConfig.partitionsConfig.size.toLong
   private val partitionPrefix = journalConfig.partitionsConfig.prefix
@@ -93,7 +96,12 @@ private[dao] final class NestedPartitions(journalConfig: JournalConfig, logger: 
       }
   }
 
-  private def attachPersistenceId(connection: Connection, persistenceId: String, minSeqNr: Long, maxSeqNr: Long): Unit = {
+  private def attachPersistenceId(
+      connection: Connection,
+      persistenceId: String,
+      minSeqNr: Long,
+      maxSeqNr: Long
+  ): Unit = {
     val existing = createdPartitions.getOrDefault(persistenceId, Nil)
     var missing: List[Long] = Nil
     var partition = maxSeqNr / partitionSize

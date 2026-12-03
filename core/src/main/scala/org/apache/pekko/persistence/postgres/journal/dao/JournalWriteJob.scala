@@ -11,7 +11,7 @@ import scala.util.Try
 /** The rows of one `asyncWriteMessages` call (of one persistence id), queued on a writer lane. Completes with `result`
   * once they are written.
   */
-private[dao] final class JournalWriteJob(
+final private[dao] class JournalWriteJob(
     val rows: Seq[JournalRow],
     result: Seq[Try[Unit]],
     val writer: BatchWriter[JournalWriteJob]

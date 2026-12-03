@@ -10,8 +10,8 @@ import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** One pooled connection pinned to a plugin thread while it is healthy: the thread keeps it between statements, so it
-  * pays neither the pool's borrow nor the validity check a pool runs on a connection that sat idle (HikariCP checks
-  * one idle for more than 500 ms, a round trip to the database).
+  * pays neither the pool's borrow nor the validity check a pool runs on a connection that sat idle (HikariCP checks one
+  * idle for more than 500 ms, a round trip to the database).
   *
   * To stay as safe as a borrowed connection:
   *   - a connection is validated when it is borrowed: by the pool for HikariCP (it checks connections that sat idle),
@@ -21,8 +21,8 @@ import scala.util.control.NonFatal
   *   - a connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool and another one is
   *     borrowed ([[afterUse]] right after a statement, or [[maintain]] while idle), so the pool's maximum lifetime,
   *     which IAM tokens and failovers rely on, keeps applying;
-  *   - after a failure the connection is discarded ([[discard]]: evicted from a HikariCP pool, closed otherwise) and the
-  *     next one is a fresh one;
+  *   - after a failure the connection is discarded ([[discard]]: evicted from a HikariCP pool, closed otherwise) and
+  *     the next one is a fresh one;
   *   - with a network timeout (the writer lanes), a statement whose answer does not arrive in time fails, instead of
   *     blocking the thread forever on a dead socket.
   *
@@ -32,7 +32,7 @@ import scala.util.control.NonFatal
   *
   * Not thread safe: only the owning thread uses it.
   */
-private[postgres] final class PinnedConnection(dataSource: DataSource, pinning: PinningSettings, owner: String) {
+final private[postgres] class PinnedConnection(dataSource: DataSource, pinning: PinningSettings, owner: String) {
   import PinnedConnection.*
 
   private val pin: Boolean = pinning.pin
@@ -137,8 +137,7 @@ private[postgres] final class PinnedConnection(dataSource: DataSource, pinning: 
       }
     }
 
-  /** Drops the connection after a failure: evicted from a HikariCP pool, so that no one gets it back, closed
-    * otherwise.
+  /** Drops the connection after a failure: evicted from a HikariCP pool, so that no one gets it back, closed otherwise.
     */
   def discard(): Unit =
     if (connection ne null) {
@@ -205,8 +204,8 @@ private[postgres] final class PinnedConnection(dataSource: DataSource, pinning: 
   * @param pin
   *   whether the threads keep their connections between operations; when false they borrow one for each operation
   * @param networkTimeout
-  *   the network timeout set on the connections, if any: a statement whose answer does not arrive in time fails and
-  *   the connection is discarded
+  *   the network timeout set on the connections, if any: a statement whose answer does not arrive in time fails and the
+  *   connection is discarded
   */
 final case class PinningSettings(
     keepaliveInterval: FiniteDuration,
@@ -218,9 +217,9 @@ final case class PinningSettings(
 
 object PinningSettings {
 
-  /** The settings of `settings`, with the pinned lifetime capped at half the pool's maximum connection lifetime when the
-    * data source is a HikariCP pool: a connection in use is never retired by HikariCP, so a pinned one must go back to
-    * the pool in time.
+  /** The settings of `settings`, with the pinned lifetime capped at half the pool's maximum connection lifetime when
+    * the data source is a HikariCP pool: a connection in use is never retired by HikariCP, so a pinned one must go back
+    * to the pool in time.
     */
   def apply(settings: DatabaseSettings, dataSource: DataSource): PinningSettings = {
     val maxLifetime = PostgresDatabase.hikariOf(dataSource) match {
@@ -238,6 +237,7 @@ private[postgres] object PinnedConnection {
   /** How soon a thread without a connection (the database was unreachable) tries to borrow one again. */
   private val RetryBorrowNanos: Long = 1000L * 1000 * 1000
   private val MinWaitNanos: Long = 1000L * 1000
+
   /** How long a thread that does not pin connections waits for work before it looks again (it has nothing to keep). */
   private val IdleWaitNanos: Long = 60L * 1000 * 1000 * 1000
 

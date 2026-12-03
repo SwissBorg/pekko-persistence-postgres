@@ -12,10 +12,10 @@ import scala.util.{Failure, Success}
 /** Supplies the databases of the plugins: user overridable, configured with
   * `pekko-persistence-postgres.database-provider-fqcn`.
   *
-  * The class is instantiated by reflection, through its constructor taking one
-  * [[org.apache.pekko.actor.ActorSystem]], and is called from a Pekko extension, so it must be thread safe. An
-  * implementation typically builds a `javax.sql.DataSource` (a connection pool) and wraps it with
-  * [[PostgresDatabase.apply]]; it may return the same instance to several plugins to share one pool.
+  * The class is instantiated by reflection, through its constructor taking one [[org.apache.pekko.actor.ActorSystem]],
+  * and is called from a Pekko extension, so it must be thread safe. An implementation typically builds a
+  * `javax.sql.DataSource` (a connection pool) and wraps it with [[PostgresDatabase.apply]]; it may return the same
+  * instance to several plugins to share one pool.
   */
 trait DatabaseProvider {
 
@@ -29,11 +29,11 @@ trait DatabaseProvider {
 
 /** The default provider: a HikariCP pool created from the plugin's `db` block (or, as a configuration fallback, its
   * legacy `slick.db` block), or the data source bound to its `jndiName`; with `use-shared-db = <name>`, the shared
-  * database configured under `pekko-persistence-postgres.shared-databases.<name>`, created on first use and closed
-  * when the actor system terminates.
+  * database configured under `pekko-persistence-postgres.shared-databases.<name>`, created on first use and closed when
+  * the actor system terminates.
   *
-  * Plugins that name the same JNDI data source share one database, closed when the actor system terminates: the
-  * threads of each would otherwise pin connections of the same pool, which cannot hold them all.
+  * Plugins that name the same JNDI data source share one database, closed when the actor system terminates: the threads
+  * of each would otherwise pin connections of the same pool, which cannot hold them all.
   */
 class DefaultDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
 
@@ -43,7 +43,7 @@ class DefaultDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
     .map {
       // Created on first use only, so a shared database no plugin uses costs nothing
       case (key, confObj: ConfigObject) => key -> new SharedDatabase(key, confObj.toConfig, system)
-      case (key, notAnObject) =>
+      case (key, notAnObject)           =>
         throw new RuntimeException(
           s"""Expected "pekko-persistence-postgres.shared-databases.$key" to be a config ConfigObject, but got ${notAnObject
               .valueType()} (${notAnObject.getClass})"""
@@ -83,7 +83,7 @@ class DefaultDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
 }
 
 /** A shared database: created on first use, closed when the actor system terminates. */
-private[db] final class SharedDatabase(name: String, config: Config, system: ActorSystem) {
+final private[db] class SharedDatabase(name: String, config: Config, system: ActorSystem) {
   lazy val database: PostgresDatabase = {
     val db = PostgresDatabase.fromSettings(DatabaseSettings.forSharedDatabase(name, config), allowShutdown = false)
     system.registerOnTermination(db.close())
@@ -97,8 +97,7 @@ object DatabaseExtension extends ExtensionId[DatabaseExtensionImpl] with Extensi
 
   private[db] val ProviderKey = "pekko-persistence-postgres.database-provider-fqcn"
 
-  /** The default provider of 0.9.x, which a configuration may name: [[DefaultDatabaseProvider]] replaces
-    * it.
+  /** The default provider of 0.9.x, which a configuration may name: [[DefaultDatabaseProvider]] replaces it.
     */
   private[db] val LegacyDefaultProvider = "org.apache.pekko.persistence.postgres.db.DefaultSlickDatabaseProvider"
 }

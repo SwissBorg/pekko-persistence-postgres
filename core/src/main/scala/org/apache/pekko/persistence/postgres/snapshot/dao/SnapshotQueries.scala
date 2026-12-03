@@ -7,7 +7,7 @@ package org.apache.pekko.persistence.postgres.snapshot.dao
 
 import org.apache.pekko.persistence.postgres.config.SnapshotTableConfiguration
 import org.apache.pekko.persistence.postgres.db.Sql
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
 /** The statements of the snapshot store, as SQL texts built once from the table configuration.
   *
@@ -38,8 +38,8 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   private val delete = sql"delete from $table where ${inTable(names.persistenceId)} = ?"
   private val latest = sql"order by $sequenceNumber desc limit 1"
 
-  /** `persistence_id, sequence_number, created, snapshot, metadata`: inserts a snapshot, or replaces the one saved
-    * with the same persistence id and sequence number.
+  /** `persistence_id, sequence_number, created, snapshot, metadata`: inserts a snapshot, or replaces the one saved with
+    * the same persistence id and sequence number.
     */
   val insertOrUpdate: Sql =
     sql"insert into $table ($columns) values (?, ?, ?, ?, ?) on conflict ($persistenceId, $sequenceNumber) " ++
@@ -51,8 +51,7 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
   /** `persistence_id, max created`: the most recent snapshot of a persistence id created at or before a timestamp. */
   val selectOneByPersistenceIdAndMaxTimestamp: Sql = sql"$select and $created <= ? $latest"
 
-  /** `persistence_id, max sequence_number`: the most recent snapshot of a persistence id at or below a sequence
-    * number.
+  /** `persistence_id, max sequence_number`: the most recent snapshot of a persistence id at or below a sequence number.
     */
   val selectOneByPersistenceIdAndMaxSequenceNr: Sql = sql"$select and $sequenceNumber <= ? $latest"
 
@@ -63,8 +62,8 @@ class SnapshotQueries(val snapshotTableCfg: SnapshotTableConfiguration) {
     sql"$select and $sequenceNumber <= ? and $created <= ? $latest"
 
   /** `persistence_id, max sequence_number, max created, min sequence_number, min created`: the most recent snapshot of
-    * a persistence id within all four bounds, each inclusive. Only for criteria with a lower bound: the others keep
-    * the statements above, and their pganalyze series.
+    * a persistence id within all four bounds, each inclusive. Only for criteria with a lower bound: the others keep the
+    * statements above, and their pganalyze series.
     */
   val selectOneByCriteria: Sql =
     sql"$select and $sequenceNumber <= ? and $created <= ? and $sequenceNumber >= ? and $created >= ? $latest"

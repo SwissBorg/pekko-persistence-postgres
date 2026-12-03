@@ -9,8 +9,8 @@ import org.postgresql.util.PGobject
 import java.sql.{PreparedStatement, ResultSet}
 
 /** How the plugin's column and row types are set as statement parameters and read from result sets, in one place, so
-  * that every statement encodes and decodes rows the same way, and the same way as 0.9.x did (other
-  * services read these tables):
+  * that every statement encodes and decodes rows the same way, and the same way as 0.9.x did (other services read these
+  * tables):
   *   - `metadata` is `jsonb`, written as a `PGobject` holding the compact JSON text and read back with circe; a SQL
   *     NULL reads as `Json.Null`;
   *   - `tags` is `int[]`, written as an `int[]` parameter (the driver binds it as an `int4[]` array) and read as
@@ -77,8 +77,7 @@ object RowCodecs {
       }
   }
 
-  /** A journal row as `select ordering, deleted, persistence_id, sequence_number, message, tags, metadata` returns
-    * it.
+  /** A journal row as `select ordering, deleted, persistence_id, sequence_number, message, tags, metadata` returns it.
     */
   val readJournalRow: ResultSet => JournalRow = rs =>
     JournalRow(

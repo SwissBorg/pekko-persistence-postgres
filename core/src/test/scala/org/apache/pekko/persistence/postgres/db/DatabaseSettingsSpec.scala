@@ -370,7 +370,7 @@ class DatabaseSettingsSpec extends SimpleSpec {
   }
 
   it should "be logged once when the database is created" in {
-    import ch.qos.logback.classic.{Level, Logger => LogbackLogger}
+    import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
     import ch.qos.logback.classic.spi.ILoggingEvent
     import ch.qos.logback.core.read.ListAppender
     val logger = org.slf4j.LoggerFactory.getLogger(classOf[PostgresDatabase]).asInstanceOf[LogbackLogger]
@@ -392,9 +392,13 @@ class DatabaseSettingsSpec extends SimpleSpec {
       appender.list.clear()
       PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString("db.maxConnections = 4"), true, () => ())
         .close()
-      appender.list.toArray(Array.empty[ILoggingEvent]).toList.map(_.getFormattedMessage).filter(
-        _.contains("legacy slick block")
-      ) shouldBe empty
+      appender.list
+        .toArray(Array.empty[ILoggingEvent])
+        .toList
+        .map(_.getFormattedMessage)
+        .filter(
+          _.contains("legacy slick block")
+        ) shouldBe empty
     } finally {
       logger.detachAppender(appender)
       logger.setLevel(level)

@@ -289,9 +289,13 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
 
   def currentEventsByTag(tag: String, offset: Long): Source[EventEnvelope, NotUsed] = {
     Source
-      .futureSource(readJournalDao.maxJournalSequence().map { maxOrderingInDb =>
-        eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
-      }(ExecutionContext.parasitic))
+      .futureSource(
+        readJournalDao
+          .maxJournalSequence()
+          .map { maxOrderingInDb =>
+            eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
+          }(ExecutionContext.parasitic)
+      )
       .mapMaterializedValue(_ => NotUsed)
   }
 

@@ -37,8 +37,8 @@ trait SnapshotDao {
   /** The most recent snapshot within every bound of `criteria`, each inclusive. The snapshot store calls it only for
     * criteria with a lower bound (`minSequenceNr` or `minTimestamp` above 0); the others go to the methods above.
     *
-    * The default ignores the lower bounds, as 0.9.x did, so that a DAO written for 0.9.x keeps working: it may return
-    * a snapshot below them. Override it to honour them.
+    * The default ignores the lower bounds, as 0.9.x did, so that a DAO written for 0.9.x keeps working: it may return a
+    * snapshot below them. Override it to honour them.
     */
   def snapshotForCriteria(
       persistenceId: String,

@@ -313,7 +313,9 @@ class NestedPartitionsJournalSequenceActorTest extends JournalSequenceActorTest(
 class PartitionedJournalSequenceActorTest extends JournalSequenceActorTest(Partitioned) {
   override def beforeEach(): Unit = {
     super.beforeEach()
-    TestDataSources.executeSql("CREATE TABLE IF NOT EXISTS j_1 PARTITION OF journal FOR VALUES FROM (0) TO (1000000000)")
+    TestDataSources.executeSql(
+      "CREATE TABLE IF NOT EXISTS j_1 PARTITION OF journal FOR VALUES FROM (0) TO (1000000000)"
+    )
   }
 
   override protected def readJournalDao(database: PostgresDatabase)(implicit system: ActorSystem): ReadJournalDao = {

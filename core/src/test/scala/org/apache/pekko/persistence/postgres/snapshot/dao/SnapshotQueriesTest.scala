@@ -38,7 +38,7 @@ class SnapshotQueriesTest extends TablesTestSpec {
   it should "create SQL query for selectOneByCriteria" in {
     queries.selectOneByCriteria shouldBe
       s"""$select and "sequence_number" <= ? and "created" <= ? and "sequence_number" >= ? and "created" >= ? """ +
-        """order by "sequence_number" desc limit 1"""
+      """order by "sequence_number" desc limit 1"""
   }
 
   it should "create SQL query for deleteAllByPersistenceId" in {
@@ -64,13 +64,13 @@ class SnapshotQueriesTest extends TablesTestSpec {
   it should "create SQL query for deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp" in {
     queries.deleteByPersistenceIdUpToMaxSequenceNrAndMaxTimestamp shouldBe
       """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."sequence_number" <= ? and """ +
-        """"snapshot"."created" <= ?"""
+      """"snapshot"."created" <= ?"""
   }
 
   it should "create SQL query for deleteByCriteria" in {
     queries.deleteByCriteria shouldBe
       """delete from "snapshot" where "snapshot"."persistence_id" = ? and "snapshot"."sequence_number" <= ? and """ +
-        """"snapshot"."created" <= ? and "snapshot"."sequence_number" >= ? and "snapshot"."created" >= ?"""
+      """"snapshot"."created" <= ? and "snapshot"."sequence_number" >= ? and "snapshot"."created" >= ?"""
   }
 
   it should "use the table and column names of the snapshot store configuration" in {
@@ -109,12 +109,14 @@ class SnapshotQueriesTest extends TablesTestSpec {
       s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" <= ? and $qualified."createdAt" <= ?"""
     custom.deleteByCriteria shouldBe
       s"""delete from $qualified where $qualified."pid" = ? and $qualified."seqNr" <= ? and $qualified."createdAt" """ +
-        s"""<= ? and $qualified."seqNr" >= ? and $qualified."createdAt" >= ?"""
+      s"""<= ? and $qualified."seqNr" >= ? and $qualified."createdAt" >= ?"""
   }
 
   it should "double the quotes inside an identifier" in {
     val custom = new SnapshotQueries(
-      new SnapshotConfig(ConfigFactory.parseString("tables.snapshot.tableName = \"snap\\\"shot\"")).snapshotTableConfiguration
+      new SnapshotConfig(
+        ConfigFactory.parseString("tables.snapshot.tableName = \"snap\\\"shot\"")
+      ).snapshotTableConfiguration
     )
     custom.deleteAllByPersistenceId shouldBe
       "delete from \"snap\"\"shot\" where \"snap\"\"shot\".\"persistence_id\" = ?"

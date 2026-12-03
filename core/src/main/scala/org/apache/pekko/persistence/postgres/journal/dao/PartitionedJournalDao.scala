@@ -77,20 +77,20 @@ class PartitionedJournalDao(database: PostgresDatabase, journalConfig: JournalCo
 /** The range partitions by `ordering` of the partitioned layout, created ahead of the journal's sequence.
   *
   * The journal follows the highest `ordering` it has written (each INSERT returns them) and the rows its lanes are
-  * inserting, which together bound the sequence's value as long as nothing else takes values from it. Before an
-  * INSERT, the lane creates partitions only if that bound might go past the partitions known to exist: on the first
-  * write (starting from the sequence's last value), or when the partitions created ahead fell behind. After an
-  * INSERT, once the bound comes within `margin` of the end of the known partitions, the lane creates the next ones,
-  * after completing the write. The margin is half a partition, and at least two batches of every lane, so that a write
-  * normally finds its partitions created and the INSERT is all it sends.
+  * inserting, which together bound the sequence's value as long as nothing else takes values from it. Before an INSERT,
+  * the lane creates partitions only if that bound might go past the partitions known to exist: on the first write
+  * (starting from the sequence's last value), or when the partitions created ahead fell behind. After an INSERT, once
+  * the bound comes within `margin` of the end of the known partitions, the lane creates the next ones, after completing
+  * the write. The margin is half a partition, and at least two batches of every lane, so that a write normally finds
+  * its partitions created and the INSERT is all it sends.
   *
   * When the sequence went past the partitions anyway (other journals writing to the same table), the INSERT fails for
   * want of a partition: the lane creates the partitions from the sequence's last value and inserts again.
   *
-  * Every partition comes with its unique index on `(persistence_id, sequence_number)`, as with 0.9.x.
-  * Shared by the lanes: the checks read atomic and volatile fields, the creations are serialized.
+  * Every partition comes with its unique index on `(persistence_id, sequence_number)`, as with 0.9.x. Shared by the
+  * lanes: the checks read atomic and volatile fields, the creations are serialized.
   */
-private[dao] final class OrderingPartitions(journalConfig: JournalConfig, laneCount: Int, logger: Logger) {
+final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCount: Int, logger: Logger) {
   private val journalTableCfg = journalConfig.journalTableConfiguration
   private val partitionSize: Long = journalConfig.partitionsConfig.size.toLong
   private val partitionPrefix = journalConfig.partitionsConfig.prefix

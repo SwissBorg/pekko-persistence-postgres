@@ -154,19 +154,21 @@ trait BaseByteArrayJournalDao
 
   def update(persistenceId: String, sequenceNr: Long, payload: AnyRef): Future[Done] = {
     val write = PersistentRepr(payload, sequenceNr, persistenceId)
-    serializer.serialize(write).transformWith {
-      case Success(row) =>
-        database.readers.run { connection =>
-          statements.update(connection, persistenceId, sequenceNr, row.message, row.metadata)
-          Done
-        }
-      case Failure(_) =>
-        Future.failed(
-          new IllegalArgumentException(
-            s"Failed to serialize ${write.getClass} for update of [$persistenceId] @ [$sequenceNr]"
+    serializer
+      .serialize(write)
+      .transformWith {
+        case Success(row) =>
+          database.readers.run { connection =>
+            statements.update(connection, persistenceId, sequenceNr, row.message, row.metadata)
+            Done
+          }
+        case Failure(_) =>
+          Future.failed(
+            new IllegalArgumentException(
+              s"Failed to serialize ${write.getClass} for update of [$persistenceId] @ [$sequenceNr]"
+            )
           )
-        )
-    }(ExecutionContext.parasitic)
+      }(ExecutionContext.parasitic)
   }
 
   override def highestSequenceNr(persistenceId: String, fromSequenceNr: Long): Future[Long] =
@@ -249,8 +251,8 @@ trait BaseByteArrayJournalDao
     batch
   }
 
-  /** Deserializes an event read by a replay (see [[JournalStatements.replayedMessagesSql]]): the default reads it as the
-    * journal's own serializer writes it.
+  /** Deserializes an event read by a replay (see [[JournalStatements.replayedMessagesSql]]): the default reads it as
+    * the journal's own serializer writes it.
     */
   protected def deserializeReplayed(
       persistenceId: String,
@@ -314,7 +316,7 @@ trait BaseByteArrayJournalDao
     * deserializes the events and calls the callback as it reads them. The next batch is queued when one completes (the
     * reader that ran it usually runs the next), so that a long replay leaves room to the reads queued meanwhile.
     */
-  private final class Replay(
+  final private class Replay(
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
@@ -403,7 +405,7 @@ object BaseByteArrayJournalDao {
 /** The first batch of a replay, read with the highest sequence number of the persistence id: rows as a replay reads
   * them (see [[JournalStatements.replayedMessagesSql]]), from `fromSequenceNr` on, at most `limit` of them.
   */
-private[dao] final class PrefetchedBatch(val fromSequenceNr: Long, limit: Int) {
+final private[dao] class PrefetchedBatch(val fromSequenceNr: Long, limit: Int) {
   @volatile var id: Long = 0L
   private var size = 0
   private var payloadBytes = 0L

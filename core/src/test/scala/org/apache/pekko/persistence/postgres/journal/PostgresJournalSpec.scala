@@ -10,8 +10,8 @@ import org.apache.pekko.actor.{Actor, ActorRef}
 import org.apache.pekko.persistence.{AtomicWrite, CapabilityFlag, PersistentImpl, PersistentRepr}
 import org.apache.pekko.persistence.JournalProtocol.{
   RecoverySuccess,
-  ReplayMessages,
   ReplayedMessage,
+  ReplayMessages,
   WriteMessages,
   WriteMessagesFailed,
   WriteMessagesSuccessful
@@ -139,7 +139,10 @@ abstract class PostgresJournalSpec(config: String, schemaType: SchemaType)
       val tableCfg = journalConfig.journalMetadataTableConfiguration
       val table = Sql.qualified(tableCfg.schemaName, tableCfg.tableName)
       TestDataSources.withConnection { c =>
-        Jdbc.option(c, sql"select max_sequence_number, min_ordering, max_ordering from $table where persistence_id = ?")(
+        Jdbc.option(
+          c,
+          sql"select max_sequence_number, min_ordering, max_ordering from $table where persistence_id = ?"
+        )(
           _.setString(1, perId)
         )(rs => (rs.getLong(1), rs.getLong(2), rs.getLong(3)))
       }

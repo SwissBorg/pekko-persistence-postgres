@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres.query.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalMetadataTableConfiguration
 import org.apache.pekko.persistence.postgres.db.Sql
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
 /** The read journal's queries on the journal metadata table (see [[ReadJournalQueries]] for how they run). */
 class ReadJournalMetadataQueries(journalMetadataTableCfg: JournalMetadataTableConfiguration) {

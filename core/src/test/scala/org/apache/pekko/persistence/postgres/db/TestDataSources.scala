@@ -79,8 +79,7 @@ class CountingDataSource(underlying: DataSource) extends DataSource {
             method.getName match {
               case "isValid" => validations.incrementAndGet()
               case "close"   => closed.incrementAndGet()
-              case "setNetworkTimeout"
-                  if networkTimeoutsSet.incrementAndGet() >= 2 && failRestoringNetworkTimeout =>
+              case "setNetworkTimeout" if networkTimeoutsSet.incrementAndGet() >= 2 && failRestoringNetworkTimeout =>
                 throw new java.sql.SQLException("cannot restore the network timeout")
               case _ => ()
             }

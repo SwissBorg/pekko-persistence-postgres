@@ -3,10 +3,10 @@ package org.apache.pekko.persistence.postgres.query
 import org.apache.pekko.persistence.postgres.JournalRow
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
 import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql, TestDataSources}
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
-/** Writes journal rows straight into the test database, with the ordering they carry: journals with gaps, or written
-  * by another layout.
+/** Writes journal rows straight into the test database, with the ordering they carry: journals with gaps, or written by
+  * another layout.
   */
 object TestJournalRows {
 

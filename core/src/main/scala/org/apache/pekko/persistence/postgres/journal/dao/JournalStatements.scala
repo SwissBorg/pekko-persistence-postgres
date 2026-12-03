@@ -4,7 +4,7 @@ package journal.dao
 import io.circe.Json
 import org.apache.pekko.persistence.postgres.config.{JournalMetadataTableConfiguration, JournalTableConfiguration}
 import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql}
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 import org.postgresql.PGStatement
 import org.postgresql.jdbc.PgResultSet
 
@@ -17,8 +17,8 @@ import scala.util.control.NonFatal
   * The texts are built once. Each statement runs synchronously, in one round trip, on the connection it is given (a
   * reader's), with no effect runtime and no transaction around a single statement: the parameters are set on the
   * prepared statement and the columns read from the result set by plain JDBC calls, with nothing allocated per row but
-  * what the row hands on. Where 0.9.x took several round trips (the journal metadata lookup and its
-  * fallback, the hard delete's transaction), one statement or one multi-statement text does the same work in one.
+  * what the row hands on. Where 0.9.x took several round trips (the journal metadata lookup and its fallback, the hard
+  * delete's transaction), one statement or one multi-statement text does the same work in one.
   *
   * @param useJournalMetadata
   *   whether the highest sequence number comes from the journal metadata table first (`use-journal-metadata`)
@@ -79,9 +79,9 @@ final class JournalStatements(
 
   /** `persistence_id, from sequence number, to sequence number, persistence_id, lowest ordering otherwise, limit`:
     * [[messagesSql]] with `ordering` bounded from below by the persistence id's `min_ordering` in the journal metadata
-    * table, when it has a row for it (by the fifth parameter otherwise, `Long.MinValue`): one statement, where the
-    * 0.9 versions looked the bound up first. The subquery's value is known when the plan starts, early enough
-    * for Postgres to skip the partitions below it.
+    * table, when it has a row for it (by the fifth parameter otherwise, `Long.MinValue`): one statement, where the 0.9
+    * versions looked the bound up first. The subquery's value is known when the plan starts, early enough for Postgres
+    * to skip the partitions below it.
     */
   val messagesMinOrderingBoundedSql: Sql =
     sql"select $selectedColumns from $journal where $persistenceId = ? and $deleted = false " ++
@@ -116,10 +116,9 @@ final class JournalStatements(
 
   /** `persistence_id, to sequence number, persistence_id, persistence_id`: hard deletion. Marks the events up to a
     * sequence number as deleted, then deletes every event below the highest one marked, which is kept so that the
-    * highest sequence number of the persistence id stays known (as
-    * [[org.apache.pekko.persistence.journal.JournalSpec]] requires). Two statements sent together: Postgres runs them
-    * in one implicit transaction, so they apply atomically, in one round trip where 0.9.x took four
-    * (an explicit transaction around an UPDATE, a SELECT and a DELETE).
+    * highest sequence number of the persistence id stays known (as [[org.apache.pekko.persistence.journal.JournalSpec]]
+    * requires). Two statements sent together: Postgres runs them in one implicit transaction, so they apply atomically,
+    * in one round trip where 0.9.x took four (an explicit transaction around an UPDATE, a SELECT and a DELETE).
     */
   val hardDeleteSql: Sql =
     sql"$markAsDeletedSql;\ndelete from $journal where $persistenceId = ? and $sequenceNumber < " ++
@@ -303,19 +302,19 @@ final class JournalStatements(
 private[dao] object JournalStatements {
 
   /** The driver's own result set under the proxies of the pool and of a JDBC wrapper, to read the rows of a result the
-    * driver has fetched whole (no fetch size, auto-commit): reading them involves no round trip, so nothing the
-    * proxies add applies, while their cost is per column and row. The AWS JDBC wrapper, through which a pool may
-    * connect to Aurora, runs every `getBytes` through its plugin pipeline, which formats an event message each time:
-    * a third of a replay's time on the reader thread. Closing the proxy closes it.
+    * driver has fetched whole (no fetch size, auto-commit): reading them involves no round trip, so nothing the proxies
+    * add applies, while their cost is per column and row. The AWS JDBC wrapper, through which a pool may connect to
+    * Aurora, runs every `getBytes` through its plugin pipeline, which formats an event message each time: a third of a
+    * replay's time on the reader thread. Closing the proxy closes it.
     */
   def driverResultSet(rs: ResultSet): ResultSet =
     try rs.unwrap(classOf[PgResultSet])
     catch { case NonFatal(_) => rs }
 
   /** The driver's own statement under the proxies of the pool and of a JDBC wrapper, to set the parameters of a
-    * statement, which involves no round trip either: through the AWS JDBC wrapper, `setBytes`, `setObject` and the
-    * like run its plugin pipeline. The statement is still executed through the proxies, which see the execution
-    * (failure detection, the pool's bookkeeping) with the parameters set.
+    * statement, which involves no round trip either: through the AWS JDBC wrapper, `setBytes`, `setObject` and the like
+    * run its plugin pipeline. The statement is still executed through the proxies, which see the execution (failure
+    * detection, the pool's bookkeeping) with the parameters set.
     */
   def driverStatement(ps: PreparedStatement): PreparedStatement =
     try

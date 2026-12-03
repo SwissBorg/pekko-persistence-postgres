@@ -37,7 +37,7 @@ object JournalSequenceActor {
   /** Missing ordering ids from `from` (included) to `until` (excluded). Only the bounds: a NumericRange counts its ids
     * as an Int, and fails on a gap of more than Int.MaxValue ids (left by a sequence moved forward, say).
     */
-  private final case class MissingRange(from: OrderingId, until: OrderingId)
+  final private case class MissingRange(from: OrderingId, until: OrderingId)
 
   /** Efficient representation of missing elements using ranges. It can be seen as a collection of OrderingIds
     */

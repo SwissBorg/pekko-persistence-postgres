@@ -3,7 +3,7 @@ package journal.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
 import org.apache.pekko.persistence.postgres.db.{RowCodecs, Sql}
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, sql}
 
 import java.sql.Connection
 import scala.util.control.NonFatal
@@ -18,13 +18,13 @@ import scala.util.control.NonFatal
   * Without `orderingSequence`, the `ordering` column is left out, for the database to fill from its default (the
   * column's sequence): this suits the plain and nested partitions layouts. With it (the partitioned layout, whose
   * `ordering` column has no default), each row takes `nextval` of that sequence inside the INSERT, which returns the
-  * values: one round trip where 0.9.x took three (the `nextval` batch, the INSERT, the COMMIT). The
-  * rows are inserted in the order given, so `ordering` grows with the sequence number of a persistence id.
+  * values: one round trip where 0.9.x took three (the `nextval` batch, the INSERT, the COMMIT). The rows are inserted
+  * in the order given, so `ordering` grows with the sequence number of a persistence id.
   *
   * @param orderingSequence
   *   the sequence `ordering` is taken from, as `nextval` names it, when the INSERT must take it itself
   */
-private[dao] final class JournalRowsInsert(
+final private[dao] class JournalRowsInsert(
     journalTableCfg: JournalTableConfiguration,
     orderingSequence: Option[String]
 ) {

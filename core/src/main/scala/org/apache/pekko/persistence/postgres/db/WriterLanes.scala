@@ -19,18 +19,17 @@ abstract class BatchWriter[J <: LaneJob] {
   /** Writes the jobs of a batch with the lane's connection, which is in auto-commit mode and must be left in it.
     *
     * When this returns, the lane completes every job not completed yet; when it throws, the lane fails every job not
-    * completed yet with that exception and discards the connection. A job that cannot be written while the others
-    * can is failed here (`job.fail(...)`) and left out; a failure of the connection itself must be thrown, for the
-    * lane to replace the connection. Called on the lane thread; `jobs` is only valid during the call.
+    * completed yet with that exception and discards the connection. A job that cannot be written while the others can
+    * is failed here (`job.fail(...)`) and left out; a failure of the connection itself must be thrown, for the lane to
+    * replace the connection. Called on the lane thread; `jobs` is only valid during the call.
     */
   def write(connection: Connection, jobs: scala.collection.IndexedSeq[J]): Unit
 
-  private[db] final def writeJobs(connection: Connection, jobs: scala.collection.IndexedSeq[LaneJob]): Unit =
+  final private[db] def writeJobs(connection: Connection, jobs: scala.collection.IndexedSeq[LaneJob]): Unit =
     write(connection, jobs.asInstanceOf[scala.collection.IndexedSeq[J]])
 }
 
-/** A unit of work for a writer lane: typically the rows of one `asyncWriteMessages` call and the promise of its
-  * result.
+/** A unit of work for a writer lane: typically the rows of one `asyncWriteMessages` call and the promise of its result.
   */
 abstract class LaneJob {
 
@@ -50,10 +49,10 @@ abstract class LaneJob {
 /** The journal's writer lanes.
   *
   * A lane is one thread with one pooled connection pinned to it while it is healthy (see [[PinnedConnection]]). Jobs
-  * are routed to a lane by a key, the persistence id, so that the writes of one persistence id run one after the
-  * other, in submission order. A lane takes the first pending job, drains the jobs queued behind it for the same
-  * writer up to the writer's batch weight, writes them all at once (for the journal: one multi-row INSERT in
-  * auto-commit mode, a single round trip), then completes every job of the batch, on the lane thread.
+  * are routed to a lane by a key, the persistence id, so that the writes of one persistence id run one after the other,
+  * in submission order. A lane takes the first pending job, drains the jobs queued behind it for the same writer up to
+  * the writer's batch weight, writes them all at once (for the journal: one multi-row INSERT in auto-commit mode, a
+  * single round trip), then completes every job of the batch, on the lane thread.
   *
   * On any failure of a batch, every job of the batch fails (a write whose outcome is unknown is never retried); after a
   * connection failure, the connection is discarded and a fresh one is borrowed right away, before the next batch. With
@@ -100,7 +99,7 @@ final class WriterLanes private[db] (
   /** Once the lanes stopped: fails the jobs left behind a lane that did not stop in time. */
   private[db] def afterStopped(): Unit = lanes.foreach(_.failQueued())
 
-  private final class Lane(index: Int) extends Runnable {
+  final private class Lane(index: Int) extends Runnable {
     val queue = new LinkedBlockingQueue[LaneJob]()
     val thread = new Thread(this, s"$name-lane-$index")
     thread.setDaemon(true)

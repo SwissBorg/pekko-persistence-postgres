@@ -1,11 +1,10 @@
 package org.apache.pekko.persistence.postgres.db
 
+import Sql.{++, sql}
 import io.circe.Json
 import org.apache.pekko.persistence.postgres.{JournalRow, SimpleSpec}
 
 import java.sql.Connection
-
-import Sql.{++, sql}
 
 class JdbcSpec extends SimpleSpec {
   import TestDataSources.*
@@ -34,7 +33,8 @@ class JdbcSpec extends SimpleSpec {
     sql"insert into jdbc_test (deleted, persistence_id, sequence_number, message, tags, metadata) values (?,?,?,?,?,?)"
   private val selectAll =
     sql"select ordering, deleted, persistence_id, sequence_number, message, tags, metadata from jdbc_test order by ordering"
-  private val insertBareSql = sql"insert into jdbc_test (persistence_id, sequence_number, message) values (?, ?, '\\x01')"
+  private val insertBareSql =
+    sql"insert into jdbc_test (persistence_id, sequence_number, message) values (?, ?, '\\x01')"
 
   private def row(seqNr: Long, tags: List[Int]): JournalRow =
     JournalRow(
@@ -70,7 +70,9 @@ class JdbcSpec extends SimpleSpec {
     rows.map(_.ordering).sorted shouldBe rows.map(_.ordering)
     // stored as int[] and compact jsonb
     readStrings(c, sql"select tags::text from jdbc_test order by ordering") shouldBe Vector("{3,500,70000}", "{}")
-    readStrings(c, sql"select jsonb_typeof(metadata) from jdbc_test where sequence_number = 1") shouldBe Vector("object")
+    readStrings(c, sql"select jsonb_typeof(metadata) from jdbc_test where sequence_number = 1") shouldBe Vector(
+      "object"
+    )
     readStrings(c, sql"select metadata->>'wid' from jdbc_test where sequence_number = 1") shouldBe Vector("w\"x")
   }
 

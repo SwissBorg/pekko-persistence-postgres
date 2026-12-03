@@ -217,8 +217,13 @@ class DatabaseProviderSpec extends SimpleSpec with ClasspathResources {
             |postgres-snapshot-store.db { jndiName = "java:/test/ds"\n $extra }
             |postgres-read-journal.db.jndiName = "java:/test/ds"
             |""".stripMargin)
-        .withFallback(ConfigFactory.load("plain-application.conf").withoutPath("postgres-journal.db")
-          .withoutPath("postgres-snapshot-store.db").withoutPath("postgres-read-journal.db"))
+        .withFallback(
+          ConfigFactory
+            .load("plain-application.conf")
+            .withoutPath("postgres-journal.db")
+            .withoutPath("postgres-snapshot-store.db")
+            .withoutPath("postgres-read-journal.db")
+        )
       var shared: PostgresDatabase = null
       withSystemConfig(jndiConfig("")) { system =>
         val config = system.settings.config

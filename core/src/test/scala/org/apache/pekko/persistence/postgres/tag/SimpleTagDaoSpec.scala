@@ -151,9 +151,11 @@ class SimpleTagDaoSpec extends SimpleSpec {
   }
 
   it should "quote the configured schema, table and column names" in {
-    executeSql("""DROP SCHEMA IF EXISTS "Tag Schema" CASCADE;
+    executeSql(
+      """DROP SCHEMA IF EXISTS "Tag Schema" CASCADE;
         |CREATE SCHEMA "Tag Schema";
-        |CREATE TABLE "Tag Schema"."Event Tags" ("Tag Id" BIGSERIAL PRIMARY KEY, "Tag Name" TEXT NOT NULL UNIQUE);""".stripMargin)
+        |CREATE TABLE "Tag Schema"."Event Tags" ("Tag Id" BIGSERIAL PRIMARY KEY, "Tag Name" TEXT NOT NULL UNIQUE);""".stripMargin
+    )
     val customDao = new SimpleTagDao(
       database,
       new TagsTableConfiguration(ConfigFactory.parseString("""

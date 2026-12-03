@@ -11,9 +11,9 @@ private[postgres] object PluginClasses {
 
   /** An instance of `fqcn`, the class configured by `configKey`, created with the constructor taking `args`.
     *
-    * A class compiled against 0.9.x (a custom DAO whose constructor takes a Slick `Database`)
-    * fails to link without Slick on the classpath: its `LinkageError`, which the JVM would treat as fatal, is reported
-    * as an ordinary failure, with an explanation.
+    * A class compiled against 0.9.x (a custom DAO whose constructor takes a Slick `Database`) fails to link without
+    * Slick on the classpath: its `LinkageError`, which the JVM would treat as fatal, is reported as an ordinary
+    * failure, with an explanation.
     */
   def create[T: ClassTag](
       system: ExtendedActorSystem,

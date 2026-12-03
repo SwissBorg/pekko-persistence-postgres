@@ -1,8 +1,8 @@
 package org.apache.pekko.persistence.postgres.db
 
-/** The text of an SQL statement, or a piece of one, built only from pieces the plugin can vouch for: the literal text of
-  * its own code, identifiers quoted by [[Sql.identifier]] or checked by [[Sql.bareIdentifier]], and values escaped by
-  * [[Sql.literal]]. Everything the plugin runs goes through it ([[Jdbc]], and the journal's own statements): a plain
+/** The text of an SQL statement, or a piece of one, built only from pieces the plugin can vouch for: the literal text
+  * of its own code, identifiers quoted by [[Sql.identifier]] or checked by [[Sql.bareIdentifier]], and values escaped
+  * by [[Sql.literal]]. Everything the plugin runs goes through it ([[Jdbc]], and the journal's own statements): a plain
   * `String`, a persistence id say, cannot reach a statement's text by mistake, as the compiler rejects it where `Sql`
   * is expected. Values that can be bound go through `PreparedStatement` parameters instead, as every statement but the
   * partitions' DDL does.

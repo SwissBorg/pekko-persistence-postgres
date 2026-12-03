@@ -8,7 +8,7 @@ package query.dao
 
 import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
 import org.apache.pekko.persistence.postgres.db.Sql
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
 /** The read journal's queries on the journal table, as SQL texts built once from the table configuration.
   *
@@ -74,12 +74,11 @@ class ReadJournalQueries(journalTableCfg: JournalTableConfiguration, includeDele
     sql"select $rowColumns from $table where $notDeletedAnd${quote(names.tags)} @> ? and ($ordering > ? and " ++
       sql"$ordering <= ?) order by $ordering"
 
-  /** `after ordering (exclusive), limit`: the next orderings of the journal, logically deleted events included (for
-    * the [[org.apache.pekko.persistence.postgres.query.JournalSequenceActor JournalSequenceActor]]).
+  /** `after ordering (exclusive), limit`: the next orderings of the journal, logically deleted events included (for the
+    * [[org.apache.pekko.persistence.postgres.query.JournalSequenceActor JournalSequenceActor]]).
     */
   val orderingByOrdering: Sql = sql"select $ordering from $table where $ordering > ? order by $ordering limit ?"
 
   /** The highest ordering of the journal, NULL when it is empty. */
   val maxOrdering: Sql = sql"select max($ordering) from $table"
 }
-

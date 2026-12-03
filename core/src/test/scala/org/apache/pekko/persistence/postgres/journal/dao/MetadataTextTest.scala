@@ -37,9 +37,11 @@ class MetadataTextTest extends AnyFlatSpec with Matchers {
   }
 
   it should "read the long names of older rows" in {
-    Metadata.fromText(
-      """{"serId": 4, "serManifest": "m", "eventManifest": "e", "writerUuid": "w", "timestamp": 12}"""
-    ).get shouldBe Metadata(4, Some("m"), Some("e"), "w", 12L)
+    Metadata
+      .fromText(
+        """{"serId": 4, "serManifest": "m", "eventManifest": "e", "writerUuid": "w", "timestamp": 12}"""
+      )
+      .get shouldBe Metadata(4, Some("m"), Some("e"), "w", 12L)
   }
 
   it should "fail for a SQL NULL" in {

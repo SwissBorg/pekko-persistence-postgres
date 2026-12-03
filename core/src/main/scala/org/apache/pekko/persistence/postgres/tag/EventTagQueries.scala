@@ -2,7 +2,7 @@ package org.apache.pekko.persistence.postgres.tag
 
 import org.apache.pekko.persistence.postgres.config.TagsTableConfiguration
 import org.apache.pekko.persistence.postgres.db.Sql
-import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier => quote, qualified, sql}
+import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
 /** The statements of the tags table, as SQL texts built once from its configuration. Each one is a single statement,
   * run in auto-commit mode: one round trip, no transaction. [[SimpleTagDao]] runs them with plain JDBC, setting the

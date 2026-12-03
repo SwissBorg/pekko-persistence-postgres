@@ -11,13 +11,13 @@ import scala.jdk.CollectionConverters.*
   * They are read from the `db` block of a plugin (`postgres-journal.db`, ...) or of a shared database
   * (`pekko-persistence-postgres.shared-databases.<name>.db`).
   *
-  * Configuration fallback: a key missing there is read from the legacy `slick.db` block, where 0.9.x of the
-  * plugin read their connection settings, so their configurations keep working unchanged (`slick.profile` and the keys
-  * that only configured the old executor or Slick itself, `numThreads`, `connectionPool`, `keepAliveConnection` and
-  * `autoCommit`, are ignored). Both the legacy names (`url`, `user`, `maxConnections`, `minConnections`, `isolation`,
-  * ...) and the HikariCP names (`jdbcUrl`, `username`, `maximumPoolSize`, `minimumIdle`, `transactionIsolation`, ...)
-  * are accepted: within a block the HikariCP name wins, as with Slick, and the `db` block wins over the legacy block
-  * whatever the names used in each.
+  * Configuration fallback: a key missing there is read from the legacy `slick.db` block, where 0.9.x of the plugin read
+  * their connection settings, so their configurations keep working unchanged (`slick.profile` and the keys that only
+  * configured the old executor or Slick itself, `numThreads`, `connectionPool`, `keepAliveConnection` and `autoCommit`,
+  * are ignored). Both the legacy names (`url`, `user`, `maxConnections`, `minConnections`, `isolation`, ...) and the
+  * HikariCP names (`jdbcUrl`, `username`, `maximumPoolSize`, `minimumIdle`, `transactionIsolation`, ...) are accepted:
+  * within a block the HikariCP name wins, as with Slick, and the `db` block wins over the legacy block whatever the
+  * names used in each.
   *
   * @param blocks
   *   the blocks the settings are read from, the first one winning: the plugin's `db` block, then its legacy `slick.db`
@@ -124,9 +124,9 @@ final class DatabaseSettings private (
   val maxPinnedConnectionLifetime: FiniteDuration =
     duration("max-pinned-connection-lifetime").getOrElse(DefaultMaxPinnedLifetime)
 
-  /** How long a writer lane waits for the database to answer before it gives up on its connection (the driver's
-    * network timeout, set on the lanes' connections): None (`0`, the default) to wait for the outcome. An INSERT given
-    * up on can still commit afterwards, after its writes were reported failed, so this is off unless configured.
+  /** How long a writer lane waits for the database to answer before it gives up on its connection (the driver's network
+    * timeout, set on the lanes' connections): None (`0`, the default) to wait for the outcome. An INSERT given up on
+    * can still commit afterwards, after its writes were reported failed, so this is off unless configured.
     */
   val writerNetworkTimeout: Option[FiniteDuration] =
     duration("writer-network-timeout").getOrElse(DefaultWriterNetworkTimeout) match {
@@ -167,9 +167,9 @@ object DatabaseSettings {
   val DefaultMaxPinnedLifetime: FiniteDuration = 5.minutes
   val DefaultWriterNetworkTimeout: FiniteDuration = Duration.Zero
 
-  /** What a plugin's configuration still reads from its legacy `slick` block, which 0.9.x read: the plugin
-    * warns about it once per database, so that a service can move its settings to the `db` block before a later
-    * version stops reading the legacy one. Only key names are kept, never values.
+  /** What a plugin's configuration still reads from its legacy `slick` block, which 0.9.x read: the plugin warns about
+    * it once per database, so that a service can move its settings to the `db` block before a later version stops
+    * reading the legacy one. Only key names are kept, never values.
     *
     * @param origin
     *   where the legacy block is defined (file and line, as Typesafe Config reports it)
@@ -299,8 +299,8 @@ object DatabaseSettings {
   }
 
   /** The settings of the database of a plugin configured in `container` (`postgres-journal`, ...). Its `db` block wins
-    * over its legacy `slick.db` block (configuration fallback for 0.9.x); `jndiName` may also sit in the
-    * legacy `slick` block or in the container itself.
+    * over its legacy `slick.db` block (configuration fallback for 0.9.x); `jndiName` may also sit in the legacy `slick`
+    * block or in the container itself.
     *
     * `numThreads` is ignored: the 0.9 reference configuration set `maxConnections` and `minConnections` to 20 in the
     * `slick.db` block of each plugin, so `numThreads` never sized the pool of a plugin.
@@ -320,8 +320,8 @@ object DatabaseSettings {
   }
 
   /** The settings of the shared database `name`, configured in `container`
-    * (`pekko-persistence-postgres.shared-databases.<name>`): its `db` block, where 0.9.x read it too, and
-    * `jndiName` in that block or in the container.
+    * (`pekko-persistence-postgres.shared-databases.<name>`): its `db` block, where 0.9.x read it too, and `jndiName` in
+    * that block or in the container.
     *
     * As with Slick, `numThreads` is the pool size (and the minimum idle connections) of a shared database that does not
     * set them, except for the one named `slick`, which the 0.9 reference configuration defined with a pool of 20.
