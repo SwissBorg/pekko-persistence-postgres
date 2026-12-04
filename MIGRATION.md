@@ -252,7 +252,9 @@ What to check:
   These statements, and the journal metadata lookup, are sent unnamed (pgjdbc's `prepareThreshold` 0 for them alone),
   so that Postgres plans each execution with its values rather than switching to a generic plan, which holds every
   partition; a `plan_cache_mode = force_generic_plan` would still force one. The read journal's windows still compute
-  their bounds in the statement.
+  their bounds in the statement. Passing those as parameters too is left for later: on a production journal, the
+  `LWLock:LockManager` waits measured negligible next to the reads from disk that the windows remove. Watch that wait
+  event as the partition count grows.
 - The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
   `PartitionedReadJournalDao` and `use-journal-metadata`) read windows of partitions the same way
   (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did). The statement of a window also reads the
