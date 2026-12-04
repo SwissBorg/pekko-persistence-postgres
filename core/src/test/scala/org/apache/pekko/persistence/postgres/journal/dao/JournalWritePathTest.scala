@@ -291,4 +291,48 @@ class PartitionedWritePathTest extends SharedActorSystemTestSpec("partitioned-ap
     val written = orderings(pid)
     written shouldBe (written.head until written.head + 2500).toList
   }
+
+  it should "create partitions without deadlocking the INSERTs that already hold the journal" in {
+    // Regression: the partitions' DDL went as one text, so one transaction. `create index if not exists` on the
+    // partition of the sequence's last value kept that partition locked (share) until `create table` of the next
+    // partition got the journal (access exclusive), and an INSERT holding the journal that routed a row to the first
+    // partition closed the cycle: Postgres aborted one of them (40P01).
+    TestDataSources.executeSql(
+      s"create table j_0 partition of journal for values from (0) to ($partitionSize);" +
+        "create unique index j_0_persistence_sequence_idx on j_0 (persistence_id, sequence_number)"
+    )
+    // the sequence in partition 0, close enough to its end that the partitions after it are to be created
+    TestDataSources.executeSql(s"select setval('journal_ordering_seq', ${partitionSize - 1})")
+    val ordering =
+      new OrderingPartitions(journalConfig, database.writerLaneCount, org.slf4j.LoggerFactory.getLogger(getClass))
+    TestDataSources.withConnection { insert =>
+      val st = insert.createStatement()
+      try {
+        insert.setAutoCommit(false)
+        // the INSERT is the one to give up when they deadlock, as when it waits the longer
+        st.execute("set deadlock_timeout = '100ms'")
+        // as an INSERT holds the journal from its planning, before it routes its rows to their partitions (without
+        // `only`, the lock would take the partitions too)
+        st.execute("lock table only journal in row exclusive mode")
+        val ddl = scala.concurrent.Future {
+          TestDataSources.withConnection { connection =>
+            Jdbc.executeText(connection.createStatement(), sql"set deadlock_timeout = '10s'")
+            ordering.afterMissingPartition(connection)
+          }
+        }(system.dispatcher)
+        // the DDL waits for the journal, to create partition 1
+        eventually {
+          TestDataSources.queryLongs(
+            "select count(*) from pg_locks " +
+              "where relation = 'journal'::regclass and mode = 'AccessExclusiveLock' and not granted"
+          ) shouldBe List(1L)
+        }
+        // the INSERT routes a row to partition 0
+        st.execute("lock table j_0 in row exclusive mode")
+        insert.commit()
+        ddl.futureValue
+      } finally st.close()
+    }
+    partitions() should contain(1L)
+  }
 }

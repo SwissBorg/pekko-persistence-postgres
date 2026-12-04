@@ -222,13 +222,11 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
     }
     logger.debug(s"Creating journal partitions ${partitionNumbers.mkString(", ")}")
     val statement = connection.createStatement()
-    try {
-      // All of them in one round trip; if any fails (another writer created one at the same time), one by one
-      try Jdbc.executeText(statement, Sql.join(ddl.map(_._1), ";\n"))
-      catch {
-        case NonFatal(_) => ddl.foreach { case (sql, details) => executeDdl(statement, sql, details) }
-      }
-    } finally statement.close()
+    // One statement per round trip, each its own transaction, as 0.9.x did. Sent as one text, they ran in one
+    // transaction: `create index if not exists` keeps its partition locked even when the index exists, and the next
+    // `create table` then waits for the journal behind INSERTs that hold it and wait for that partition (deadlock).
+    try ddl.foreach { case (sql, details) => executeDdl(statement, sql, details) }
+    finally statement.close()
   }
 
   private def executeDdl(statement: java.sql.Statement, ddl: Sql, details: String): Unit =
