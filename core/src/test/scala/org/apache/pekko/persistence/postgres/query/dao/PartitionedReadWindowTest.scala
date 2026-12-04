@@ -10,14 +10,14 @@ import org.apache.pekko.persistence.postgres.db.{
   RecordingDataSource,
   TestDataSources
 }
-import org.apache.pekko.persistence.postgres.journal.dao.PartitionedJournalDao
+import org.apache.pekko.persistence.postgres.journal.dao.{JournalStatements, PartitionedJournalDao}
 import org.apache.pekko.persistence.postgres.query.javadsl.PostgresReadJournal
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao}
 import org.apache.pekko.persistence.postgres.util.Schema.Partitioned
 import org.apache.pekko.stream.KillSwitches
 import org.apache.pekko.stream.scaladsl.{Keep, Sink}
 
-import java.sql.PreparedStatement
+import java.sql.{Connection, PreparedStatement}
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.collection.immutable.Seq
@@ -90,8 +90,15 @@ class PartitionedReadWindowTest
   private lazy val unwindowedNotDeleted =
     readDao("includeLogicallyDeleted" -> java.lang.Boolean.FALSE, "partition-windows" -> List.empty[Int].asJava)
 
-  private lazy val windowSql: String =
-    windowed.queries.messagesInWindowQuery(readJournalConfig.journalMetadataTableConfiguration)
+  private lazy val windowSql: String = windowed.queries.messagesInWindowQuery
+  // The journal metadata row that bounds the windows, looked up with the journal's statement
+  private lazy val statements = new JournalStatements(
+    readJournalConfig.journalTableConfiguration,
+    readJournalConfig.journalMetadataTableConfiguration,
+    useJournalMetadata = true,
+    minOrderingFromMetadata = true
+  )
+  private lazy val metadataSql: String = statements.journalMetadataSql
   private lazy val fallbackSql: String = windowed.queries.messagesMinOrderingBoundedQuery
 
   override def beforeAll(): Unit = {
@@ -172,6 +179,33 @@ class PartitionedReadWindowTest
       } finally ps.close()
     }
 
+  // The relation locks (tables, partitions, indexes) a backend holds after `f`, in one transaction: Postgres keeps them
+  // until it ends
+  private def relationLocks(f: Connection => Unit): Int =
+    TestDataSources.withConnection { connection =>
+      connection.setAutoCommit(false)
+      try {
+        f(connection)
+        val rs = connection
+          .createStatement()
+          .executeQuery(
+            "select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'relation' " +
+              "and relation <> 'pg_locks'::regclass"
+          )
+        rs.next()
+        rs.getInt(1)
+      } finally connection.rollback()
+    }
+
+  private def journalPartitions: Int =
+    TestDataSources.withConnection { connection =>
+      val rs = connection
+        .createStatement()
+        .executeQuery("select count(*) from pg_inherits where inhparent = 'journal'::regclass")
+      rs.next()
+      rs.getInt(1)
+    }
+
   // A DAO on a database of its own, closed after `f`: the last poll of a live query may still run once it is stopped
   private def withOwnDatabase(
       overrides: (String, AnyRef)*
@@ -196,15 +230,14 @@ class PartitionedReadWindowTest
     reads(pid, 8, 12, Long.MaxValue, 3, (8L to 12L).toList)
     reads(pid, 1, 12, Long.MaxValue, 3, (1L to 12L).toList)
 
+    val row = TestDataSources.withConnection(statements.journalMetadata(_, pid)).get
     val windowedPartitions = partitionsRead(windowSql) { ps =>
       ps.setString(1, pid)
-      ps.setString(2, pid)
-      ps.setLong(3, 8)
-      ps.setLong(4, 12)
-      ps.setLong(5, PartitionSize)
-      ps.setLong(6, 1)
-      ps.setLong(7, PartitionSize)
-      ps.setLong(8, 3)
+      ps.setLong(2, 8)
+      ps.setLong(3, 12)
+      ps.setLong(4, (row.maxOrdering / PartitionSize - 1) * PartitionSize)
+      ps.setLong(5, row.maxOrdering)
+      ps.setLong(6, 3)
     }
     val fromFirstEvent = partitionsRead(fallbackSql) { ps =>
       ps.setString(1, pid)
@@ -222,13 +255,16 @@ class PartitionedReadWindowTest
     write(pid, (1L to 5L).toList)
     filler(300)
     write(pid, (6L to 12L).toList)
-    statementsOf(read(windowed, pid, 13, Long.MaxValue, 100) shouldBe Nil) shouldBe List(windowSql)
-    statementsOf(read(windowed, pid, 9, Long.MaxValue, 100) shouldBe (9L to 12L).toList) shouldBe List(windowSql)
+    // Beyond the highest sequence number of the journal metadata row: no event to read
+    statementsOf(read(windowed, pid, 13, Long.MaxValue, 100) shouldBe Nil) shouldBe List(metadataSql)
+    statementsOf(read(windowed, pid, 9, Long.MaxValue, 100) shouldBe (9L to 12L).toList) shouldBe
+      List(metadataSql, windowSql)
+    // The later batches bound their windows with the row of the first one, up to its highest sequence number
     statementsOf(readInBatches(windowed, pid, 8, Long.MaxValue, 2) shouldBe (8L to 12L).toList) shouldBe
-      List.fill(3)(windowSql)
+      metadataSql :: List.fill(3)(windowSql)
     // Without journal metadata row: the query without bound, as before
     statementsOf(read(windowed, s"unknown-${UUID.randomUUID()}", 1, Long.MaxValue, 100) shouldBe Nil) shouldBe
-      List(windowSql, windowed.queries.messagesQuery)
+      List(metadataSql, windowed.queries.messagesQuery)
   }
 
   it should "read old events with the statement from the first event once the windows missed them" in {
@@ -240,7 +276,7 @@ class PartitionedReadWindowTest
     write(pid, (10L to 12L).toList)
     // Both windows miss event 1, then each batch reads from the first event, until the end
     statementsOf(readInBatches(windowed, pid, 1, Long.MaxValue, 3) shouldBe (1L to 12L).toList) shouldBe
-      List(windowSql, windowSql) ++ List.fill(5)(fallbackSql)
+      List(metadataSql, windowSql, windowSql) ++ List.fill(5)(fallbackSql)
   }
 
   it should "read on with a wider window, then without, when the events to read span more partitions" in {
@@ -277,7 +313,41 @@ class PartitionedReadWindowTest
     reads(pid, 7, 8, Long.MaxValue, 1, Nil)
   }
 
-  "A live query of the events of a persistence id" should "poll with the window statement once caught up, after reading old events" in {
+  it should "lock only the partitions it reads, also once the driver prepared its statements on the server" in {
+    val old = s"locks-old-${UUID.randomUUID()}"
+    write(old, (1L to 5L).toList)
+    filler(300)
+    write(old, (6L to 12L).toList)
+    val young = s"locks-young-${UUID.randomUUID()}"
+    write(young, (1L to 6L).toList)
+    val partitions = journalPartitions
+    partitions should be >= 30
+
+    // Ten times on a connection, past the driver's prepareThreshold: a generic plan would hold every partition
+    val window = relationLocks { connection =>
+      (1 to 10).foreach { _ =>
+        val row = windowed.windowMetadata(connection, old).get
+        windowed.readWindow(connection, old, 8, 12, 3, row, 2).map(_.sequenceNumber) shouldBe List(8L, 9L, 10L)
+      }
+    }
+    val fromFirstEvent = relationLocks { connection =>
+      val lowest = windowed.lookupMinOrdering(connection, young)
+      lowest should not be empty
+      (1 to 10).foreach { _ =>
+        windowed.readMessages(connection, young, 1, 6, 3, lowest).map(_.sequenceNumber) shouldBe List(1L, 2L, 3L)
+      }
+    }
+    // A partition and its indexes are 4 relations; the partitions created ahead of the writes are above the young
+    // persistence id's events, so that the statement from its first event reads them too
+    val locks = s"$partitions partitions, locks: window $window, from the first event $fromFirstEvent"
+    info(locks)
+    withClue(s"$locks: ") {
+      window should be <= 16
+      fromFirstEvent should be <= 40
+    }
+  }
+
+  "A live query of the events of a persistence id" should "poll with the journal metadata row alone once caught up, after reading old events, and read the new events with the window" in {
     val pid = s"live-${UUID.randomUUID()}"
     write(pid, (1L to 5L).toList)
     filler(300)
@@ -291,17 +361,20 @@ class PartitionedReadWindowTest
         .run()
       try {
         eventually(received.asScala.toList shouldBe (1L to 8L).toList)
-        // The windows missed event 1: from the first event until caught up, then the windows again
-        eventually(recording.preparedSql.count(_ == windowSql) should be >= 6)
+        // The windows missed event 1: from the first event until caught up, then the journal metadata row alone, as
+        // long as it has no new event
+        eventually(recording.preparedSql.count(_ == metadataSql) should be >= 4)
         val statements = recording.preparedSql
-        statements.take(2) shouldBe List(windowSql, windowSql)
-        statements.drop(2).takeWhile(_ == fallbackSql) should not be empty
-        statements.drop(2).dropWhile(_ == fallbackSql).toSet shouldBe Set(windowSql)
+        statements.take(3) shouldBe List(metadataSql, windowSql, windowSql)
+        statements.drop(3).takeWhile(_ == fallbackSql) should not be empty
+        statements.drop(3).dropWhile(_ == fallbackSql).toSet shouldBe Set(metadataSql)
 
         write(pid, (9L to 10L).toList)
         eventually(received.asScala.toList shouldBe (1L to 10L).toList)
-        eventually(recording.preparedSql.size should be >= statements.size + 3)
-        recording.preparedSql.drop(statements.size).toSet shouldBe Set(windowSql)
+        eventually(recording.preparedSql.drop(statements.size).count(_ == metadataSql) should be >= 3)
+        val polls = recording.preparedSql.drop(statements.size)
+        polls.count(_ == windowSql) shouldBe 1
+        polls.toSet shouldBe Set(metadataSql, windowSql)
       } finally killSwitch.shutdown()
     }
   }
@@ -314,7 +387,7 @@ class PartitionedReadWindowTest
     val received = new ConcurrentLinkedQueue[Long]()
     withOwnDatabase("includeLogicallyDeleted" -> java.lang.Boolean.FALSE) { (dao, recording) =>
       // The texts without the logically deleted events
-      val windowSql = dao.queries.messagesInWindowQuery(readJournalConfig.journalMetadataTableConfiguration)
+      val windowSql = dao.queries.messagesInWindowQuery
       val fallbackSql = dao.queries.messagesMinOrderingBoundedQuery
       val killSwitch = dao
         .messagesWithBatch(pid, 1, Long.MaxValue, 3, Some(20.millis -> system.scheduler))
@@ -322,17 +395,17 @@ class PartitionedReadWindowTest
         .toMat(Sink.foreach(event => received.add(event.get._1.sequenceNr)))(Keep.left)
         .run()
       try {
-        eventually(recording.preparedSql.size should be >= 6)
+        eventually(recording.preparedSql.size should be >= 7)
         val statements = recording.preparedSql
-        statements.take(3) shouldBe List(windowSql, windowSql, fallbackSql)
-        statements.drop(3).toSet shouldBe Set(fallbackSql)
+        statements.take(4) shouldBe List(metadataSql, windowSql, windowSql, fallbackSql)
+        statements.drop(4).toSet shouldBe Set(fallbackSql)
         received shouldBe empty
 
-        // A new event: read from the first event, past where the windows missed, then the windows again
+        // A new event: read from the first event, past where the windows missed, then the journal metadata row alone
         write(pid, List(6L))
         eventually(received.asScala.toList shouldBe List(6L))
         eventually(recording.preparedSql.drop(statements.size).dropWhile(_ == fallbackSql).size should be >= 3)
-        recording.preparedSql.drop(statements.size).dropWhile(_ == fallbackSql).toSet shouldBe Set(windowSql)
+        recording.preparedSql.drop(statements.size).dropWhile(_ == fallbackSql).toSet shouldBe Set(metadataSql)
       } finally killSwitch.shutdown()
     }
   }

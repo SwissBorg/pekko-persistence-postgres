@@ -12,6 +12,7 @@ import org.apache.pekko.persistence.PersistentRepr
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
 import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, ReaderPool, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.journal.dao.{FlowControl, JournalStatements}
+import org.apache.pekko.persistence.postgres.journal.dao.JournalStatements.JournalMetadata
 import org.apache.pekko.persistence.postgres.serialization.FlowPersistentReprSerializer
 import org.apache.pekko.persistence.postgres.tag.TagIdResolver
 import org.apache.pekko.stream.Materializer
@@ -50,8 +51,9 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     */
   protected def readsJournalMetadataApart: Boolean = false
 
-  // For the highest sequence number of a persistence id: the statements the journal of this layout runs for it
-  private lazy val journalStatements = new JournalStatements(
+  // For the highest sequence number of a persistence id and the journal metadata row of the windows: the journal's own
+  // statements, so the same texts (and pganalyze series) as its recoveries
+  protected lazy val journalStatements = new JournalStatements(
     readJournalConfig.journalTableConfiguration,
     readJournalConfig.journalMetadataTableConfiguration,
     readJournalConfig.useJournalMetadata,
@@ -164,14 +166,17 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
   /** One batch of the events of a persistence id on a reader, and where the next batch reads.
     *
-    * With partition windows, the batch first reads the window of [[Position.window]] (see [[readWindow]]), and only
-    * delivers the events that follow the last one delivered without a gap: those are the first events the query without
-    * window would return, as a persistence id's sequence numbers are unique. It stops there when the batch is full, or
-    * when the next sequence number is beyond the persistence id's highest one (read in the same statement, so above
-    * every event the statement could see) or `toSequenceNr`: no event is left out then. Otherwise (a gap, or fewer
-    * events than the highest sequence number promises) it reads on from the first missing event with the next window,
-    * then with the statement bounded by the persistence id's lowest ordering, which also crosses the persistence id's
-    * own gaps.
+    * With partition windows, the batch bounds them with the persistence id's journal metadata row (see
+    * [[windowMetadata]]). It reads the row first unless the query has one from an earlier batch and has not read past
+    * its highest sequence number: the events up to that one were stored when the row was read, inside its orderings. A
+    * batch beyond the persistence id's highest sequence number (or `toSequenceNr`) then stops there, without reading
+    * events: one statement for a poll that finds no new event. The batch reads the window of [[Position.window]] (see
+    * [[readWindow]]), and only delivers the events that follow the last one delivered without a gap: those are the
+    * first events the query without window would return, as a persistence id's sequence numbers are unique. It stops
+    * there when the batch is full, or when the next sequence number is beyond the row's highest one or `toSequenceNr`:
+    * no event is left out then. Otherwise (a gap, or fewer events than the highest sequence number promises) it reads
+    * on from the first missing event with the next window, then with the statement bounded by the persistence id's
+    * lowest ordering, which also crosses the persistence id's own gaps.
     */
   private def readMessagesBatch(
       persistenceId: String,
@@ -187,30 +192,40 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       var window = position.window
       var missedAt = position.missedAt
       var minOrdering = position.minOrdering
+      var metadata = position.metadata
       var metadataRead = false
       var complete = false
-      while (!complete && window < partitionWindows.size) {
+      if (window < partitionWindows.size && metadata.forall(next > _.maxSequenceNr)) {
+        metadata = windowMetadata(connection, persistenceId)
         metadataRead = true
-        readWindow(connection, persistenceId, next, toSequenceNr, max - count, partitionWindows(window)) match {
+        metadata match {
           case None =>
             // No journal metadata row: no window to read
             window = partitionWindows.size
-          case Some(read) =>
-            minOrdering = Some(read.minOrdering)
-            val rows = read.rows.iterator
-            var contiguous = true
-            while (contiguous && rows.hasNext) {
-              val row = rows.next()
-              if (row.sequenceNumber == next) {
-                delivered += row
-                next += 1
-                count += 1
-              } else contiguous = false
-            }
-            complete = count == max || next > math.min(toSequenceNr, read.highestSequenceNr)
-            if (!complete) window += 1
+            if (missedAt.isEmpty) missedAt = Some(next)
+          case Some(row) =>
+            minOrdering = Some(row.minOrdering)
+            complete = next > math.min(toSequenceNr, row.maxSequenceNr)
         }
-        if (!complete && missedAt.isEmpty) missedAt = Some(next)
+      }
+      while (!complete && window < partitionWindows.size) {
+        val row = metadata.get
+        val rows =
+          readWindow(connection, persistenceId, next, toSequenceNr, max - count, row, partitionWindows(window)).iterator
+        var contiguous = true
+        while (contiguous && rows.hasNext) {
+          val event = rows.next()
+          if (event.sequenceNumber == next) {
+            delivered += event
+            next += 1
+            count += 1
+          } else contiguous = false
+        }
+        complete = count == max || next > math.min(toSequenceNr, row.maxSequenceNr)
+        if (!complete) {
+          window += 1
+          if (missedAt.isEmpty) missedAt = Some(next)
+        }
       }
       if (!complete) {
         val lowest = if (metadataRead) minOrdering else minOrdering.orElse(lookupMinOrdering(connection, persistenceId))
@@ -223,8 +238,8 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       // the next batches read with the first window again; until then they keep the window they reached, so that a
       // query reading old events does not pay the windows' statements on every batch
       val nextPosition =
-        if (rows.size < max && missedAt.exists(_ < nextFrom)) Position(minOrdering, 0, None)
-        else Position(minOrdering, window, missedAt)
+        if (rows.size < max && missedAt.exists(_ < nextFrom)) Position(minOrdering, 0, None, metadata)
+        else Position(minOrdering, window, missedAt, metadata)
       (deserialize(rows), nextPosition)
     }
 
@@ -294,18 +309,24 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     */
   protected def partitionWindows: Vector[Int] = Vector.empty
 
-  /** On a reader thread: the events of a persistence id in a window of the last `partitions` partitions of its events,
-    * by sequence number, at most `max`, with the persistence id's highest sequence number and lowest ordering from the
-    * same snapshot; None when the layout cannot tell them. Only called with [[partitionWindows]].
+  /** On a reader thread: the persistence id's journal metadata row, which bounds the windows, if it has one. Only
+    * called with [[partitionWindows]].
     */
-  protected def readWindow(
+  protected[dao] def windowMetadata(connection: Connection, persistenceId: String): Option[JournalMetadata] =
+    journalStatements.journalMetadata(connection, persistenceId)
+
+  /** On a reader thread: the events of a persistence id in a window of the last `partitions` partitions of its events,
+    * as its journal metadata row bounds them, by sequence number, at most `max`. Only called with [[partitionWindows]].
+    */
+  protected[dao] def readWindow(
       connection: Connection,
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
       max: Long,
+      metadata: JournalMetadata,
       partitions: Int
-  ): Option[WindowRead] = None
+  ): Vector[JournalRow] = Vector.empty
 
   override def journalSequence(offset: Long, limit: Long): Source[Long, NotUsed] =
     Source.lazyFuture(() => readOrderings(offset, limit)).mapConcat(identity)
@@ -344,16 +365,19 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
 object BaseByteArrayReadJournalDao {
 
-  /** The events of a persistence id in a partition window, and its highest sequence number and lowest ordering. */
-  final case class WindowRead(rows: Vector[JournalRow], highestSequenceNr: Long, minOrdering: Long)
-
   /** Where the batches of a query of the events of a persistence id read: the persistence id's lowest ordering once
-    * known, the index of the partition window the next batch reads first (the number of windows: none), and the
-    * sequence number from which the windows missed events since they last read the first window.
+    * known, the index of the partition window the next batch reads first (the number of windows: none), the sequence
+    * number from which the windows missed events since they last read the first window, and the journal metadata row
+    * the windows were last bounded with.
     */
-  final case class Position(minOrdering: Option[Long], window: Int, missedAt: Option[Long])
+  final case class Position(
+      minOrdering: Option[Long],
+      window: Int,
+      missedAt: Option[Long],
+      metadata: Option[JournalMetadata]
+  )
 
   object Position {
-    val Start: Position = Position(None, 0, None)
+    val Start: Position = Position(None, 0, None, None)
   }
 }

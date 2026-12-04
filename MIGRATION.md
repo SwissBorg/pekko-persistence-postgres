@@ -257,14 +257,18 @@ What to check:
   event as the partition count grows.
 - The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
   `PartitionedReadJournalDao` and `use-journal-metadata`) read windows of partitions the same way
-  (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did). The statement of a window also reads the
-  persistence id's highest sequence number, from the same snapshot: when the events read stop below it, the window
-  missed some; when they reach it, the query is at the end of the events, so a poll of a live query that finds no new
-  event is one statement, without reading every partition from `min_ordering`. It also replaces the lookup of
+  (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did), with the bounds as parameters too. A batch
+  reads the persistence id's journal metadata row first (the journal's statement), unless an earlier batch of the
+  query read it and the query has not gone past its highest sequence number, as the events up to it lie within its
+  orderings. That number tells the end of the events: when the events read stop below it, the window missed some;
+  when the query is past it, there is nothing to read, so a poll of a live query that finds no new event is one
+  statement, the journal metadata row's, and one that finds new events two. The row also replaces the lookup of
   `min_ordering` each query ran first. After the windows miss events (a query that starts with old events), the next
   batches read from `min_ordering` directly until the query has read past them and caught up; while it waits on events
   that it does not see (deleted events left out by `includeLogicallyDeleted = false`), its polls read from
-  `min_ordering`, one statement each, as in 0.9.x.
+  `min_ordering`, one statement each, as in 0.9.x. The statements of the windows and from `min_ordering` are sent
+  unnamed, as the replays' are: 0.9.x left the driver to prepare its statement from `min_ordering` on the server after
+  5 executions on a connection, and Postgres could then plan it generically and lock every partition.
 - Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
   0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
   below it. Criteria without a lower bound behave and run as before: recovery (`SnapshotSelectionCriteria.Latest`)
@@ -306,9 +310,8 @@ Some change by design, to save round trips, and start new series:
   its own, with the replays that look it up), then `max(sequence_number)` only without a row;
 - with journal metadata, a replay of the partitioned layout first runs the statement of its window of partitions, and
   the statement bounded from `min_ordering` only for the replays that the windows miss, both with the bounds as
-  parameters (series of their own); the read journal's
-  events by persistence id likewise, its window statement (a series of its own) replacing the lookup of the journal
-  metadata's orderings;
+  parameters (series of their own); the read journal's events by persistence id likewise, with the journal's metadata
+  row lookup and its window statement (a series of its own) replacing the lookup of the journal metadata's orderings;
 - the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads
   `pg_sequence_last_value`;
 - the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement;

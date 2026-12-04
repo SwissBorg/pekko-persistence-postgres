@@ -6,7 +6,7 @@
 package org.apache.pekko.persistence.postgres
 package query.dao
 
-import org.apache.pekko.persistence.postgres.config.{JournalMetadataTableConfiguration, JournalTableConfiguration}
+import org.apache.pekko.persistence.postgres.config.JournalTableConfiguration
 import org.apache.pekko.persistence.postgres.db.Sql
 import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 
@@ -65,41 +65,17 @@ class ReadJournalQueries(journalTableCfg: JournalTableConfiguration, includeDele
     sql"select $rowColumns from $table where $notDeletedAnd$persistenceId = ? and $sequenceNumber >= ? and " ++
       sql"$sequenceNumber <= ? and $ordering >= ? order by $sequenceNumber limit ?"
 
-  /** `persistence_id, persistence_id, from sequence number, to sequence number (both inclusive), partition size,
-    * partitions before the last one, partition size, limit`: [[messagesQuery]] with `ordering` bounded to a window of
-    * the partitions of the persistence id's last events, from the journal metadata table: from the start of the
-    * partition of its `max_ordering`, some partitions back (not below its `min_ordering`), up to its `max_ordering`.
-    * Postgres skips the partitions outside the window when it joins them to the journal metadata row, however old the
-    * persistence id. Each row has the journal row's columns, then the persistence id's `max_sequence_number` and
-    * `min_ordering`: one row with NULL journal columns when the window holds no event, no row without a journal
-    * metadata row. All come from one snapshot, so `max_sequence_number` bounds the sequence numbers of the events in
-    * and out of the window.
+  /** `persistence_id, from sequence number, to sequence number (both inclusive), lowest ordering, highest ordering,
+    * limit`: [[messagesQuery]] with `ordering` bounded to a window of the partitions of the persistence id's last
+    * events, computed from its journal metadata row (see [[PartitionedReadJournalDao]]). The bounds are parameters, as
+    * the journal's replays bind them: Postgres knows them when it plans the statement, so that the plan leaves out the
+    * partitions outside the window and the statement opens and locks only those in it, however old the persistence id.
+    * Bounds computed in the statement, from the journal metadata row, would only be known as it runs: Postgres would
+    * open and lock every partition of the journal and its indexes first.
     */
-  def messagesInWindowQuery(metadataTableCfg: JournalMetadataTableConfiguration): Sql = {
-    val metadataNames = metadataTableCfg.columnNames
-    val metadata = qualified(metadataTableCfg.schemaName, metadataTableCfg.tableName)
-    val minOrdering = quote(metadataNames.minOrdering)
-    val maxOrdering = quote(metadataNames.maxOrdering)
-    val maxSequenceNumber = quote(metadataNames.maxSequenceNumber)
-    val windowRowColumns = Sql.join(
-      List(
-        names.ordering,
-        names.deleted,
-        names.persistenceId,
-        names.sequenceNumber,
-        names.message,
-        names.tags,
-        names.metadata
-      ).map(name => sql"w.${quote(name)}"),
-      ", "
-    )
-    sql"select $windowRowColumns, m.$maxSequenceNumber, m.$minOrdering from (select $minOrdering, $maxOrdering, " ++
-      sql"$maxSequenceNumber from $metadata where ${quote(metadataNames.persistenceId)} = ? limit 1) m " ++
-      sql"left join lateral (select $rowColumns from $table where $notDeletedAnd$persistenceId = ? and " ++
-      sql"$sequenceNumber >= ? and $sequenceNumber <= ? and $ordering >= greatest(m.$minOrdering, " ++
-      sql"(m.$maxOrdering / ? - ?) * ?) and $ordering <= m.$maxOrdering order by $sequenceNumber limit ?) w on true " ++
-      sql"order by w.$sequenceNumber"
-  }
+  val messagesInWindowQuery: Sql =
+    sql"select $rowColumns from $table where $notDeletedAnd$persistenceId = ? and $sequenceNumber >= ? and " ++
+      sql"$sequenceNumber <= ? and $ordering >= ? and $ordering <= ? order by $sequenceNumber limit ?"
 
   /** `tag ids (an event must carry all of them), after ordering (exclusive), up to ordering (inclusive)`: the events of
     * a tag in an ordering window, by ordering. Not limited: the read journal bounds the window instead.
