@@ -250,4 +250,27 @@ class DatabaseProviderSpec extends SimpleSpec with ClasspathResources {
       jndiBindings = Map.empty
     }
   }
+
+  "A database" should "name its threads after the HikariCP pool a provider supplies, unless poolName is set" in {
+    // Regression: a provider names the pool it creates from its own settings, which the plugin does not read, so the
+    // threads of every database it supplied were named after `db`
+    val hikari = new com.zaxxer.hikari.HikariConfig()
+    hikari.setJdbcUrl(TestDataSources.url)
+    hikari.setUsername(TestDataSources.user)
+    hikari.setPassword(TestDataSources.password)
+    hikari.setMaximumPoolSize(2)
+    hikari.setPoolName("provider-pool")
+    val pool = new com.zaxxer.hikari.HikariDataSource(hikari)
+    def threadName(database: PostgresDatabase): String =
+      try database.readers.run(_ => Thread.currentThread().getName).futureValue
+      finally database.close()
+    try {
+      threadName(PostgresDatabase(pool, ConfigFactory.empty, allowShutdown = true, () => ())) should
+        startWith("pekko-persistence-postgres-provider-pool-")
+      threadName(PostgresDatabase(pool, ConfigFactory.parseString("db.poolName = journal"), true, () => ())) should
+        startWith("pekko-persistence-postgres-journal-")
+      threadName(PostgresDatabase(TestDataSources.simple(), ConfigFactory.empty, true, () => ())) should
+        startWith("pekko-persistence-postgres-db-")
+    } finally pool.close()
+  }
 }

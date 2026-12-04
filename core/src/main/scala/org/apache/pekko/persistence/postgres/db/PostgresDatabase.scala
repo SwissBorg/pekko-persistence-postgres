@@ -40,6 +40,13 @@ final class PostgresDatabase private (
   @volatile private var lanes: WriterLanes = _
   @volatile private var readerPool: ReaderPool = _
 
+  /** The name of the database in the names of its threads and in its logs: `poolName`, or else the name of the HikariCP
+    * pool behind the data source (a provider names the pool it creates from its own settings, which the plugin does not
+    * read), or else `db`.
+    */
+  val name: String =
+    settings.poolName.orElse(hikariOf(dataSource).flatMap(hikari => Option(hikari.getPoolName))).getOrElse("db")
+
   /** The size of the connection pool when the plugin knows it: HikariCP's maximum pool size (also through a data source
     * wrapping a HikariCP pool), else the pool size set in the settings (`maxConnections` or `maximumPoolSize`), which
     * for another kind of data source (a JNDI one, say) is the number of connections the plugin may take from it.
@@ -122,7 +129,7 @@ final class PostgresDatabase private (
   // Once per database, so once per plugin unless plugins share it: the legacy keys this configuration still relies on
   settings.legacyFallback.foreach(fallback => log.warn(s"$this: ${fallback.message}"))
 
-  private def threadNamePrefix: String = s"pekko-persistence-postgres-${settings.poolName.getOrElse("db")}-$id"
+  private def threadNamePrefix: String = s"pekko-persistence-postgres-$name-$id"
 
   /** The writer lanes, started on first use. */
   def writerLanes: WriterLanes = {
@@ -188,7 +195,7 @@ final class PostgresDatabase private (
       catch { case NonFatal(e) => log.warn(s"Failed to close the data source of $this", e) }
     }
 
-  override def toString: String = s"PostgresDatabase(${settings.poolName.getOrElse("db")}-$id)"
+  override def toString: String = s"PostgresDatabase($name-$id)"
 }
 
 object PostgresDatabase {

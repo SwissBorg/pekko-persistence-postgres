@@ -79,7 +79,7 @@ pool, and the threads the plugin runs on it. Every key is optional; the defaults
 | `maxLifetime` | 30 min | keep it above twice `max-pinned-connection-lifetime` |
 | `leakDetectionThreshold` | 0 (disabled) | keep it 0, or above `max-pinned-connection-lifetime`: a pinned connection counts as in use |
 | `initializationFailTimeout` | -1 | |
-| `poolName` | HikariCP's | also names the plugin's threads |
+| `poolName` | HikariCP's | also names the plugin's threads (unset: after the HikariCP pool a provider supplies) |
 | `properties { }` | | driver (or data source) properties |
 | `driver`, `dataSourceClass`, `keepaliveTime`, `connectionTestQuery`, `connectionInitSql`, `catalog`, `schema`, `transactionIsolation`, `readOnly`, `registerMbeans`, `exceptionOverrideClassName`, `isolateInternalQueries`, `allowPoolSuspension` | | passed to HikariCP when set |
 | `pin-connections` | off | the lanes and readers borrow a connection for each operation (a lane: for each batch); on: they keep their connections |
