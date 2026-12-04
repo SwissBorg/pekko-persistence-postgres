@@ -60,10 +60,10 @@ deletes, tag lookups and inserts, journal deletes and in-place updates, and the 
 
 - Readers start on demand, and each borrows a connection for each read.
 - A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each, after the highest sequence
-  number, which Pekko reads first. In the partitioned layout with journal metadata, a replay that does not find the
-  journal metadata row its highest sequence number read looked up reads it first, the highest sequence number of a
-  persistence id without a row takes two statements, and a page whose events a window of partitions missed runs one
-  more statement per window (`replayPartitionWindows`), on the same reader and connection.
+  number, which Pekko reads first. In the partitioned layout with journal metadata, a page whose events a window of
+  partitions missed runs one more statement per window (`replayPartitionWindows`), on the same reader and connection,
+  and a replay that does not find the journal metadata row its highest sequence number read looked up reads it first.
+  The highest sequence number of a persistence id without a journal metadata row takes two statements.
   The read journal's batches of events by persistence id do the same (`partition-windows`).
 - A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
   recovery, say), it runs on that same reader, with no extra hand-off.

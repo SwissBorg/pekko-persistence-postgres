@@ -1,13 +1,18 @@
 package org.apache.pekko.persistence.postgres
 package journal.dao
 
-import com.typesafe.config.ConfigValueFactory
+import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase, TestDataSources}
+import org.apache.pekko.persistence.postgres.db.{
+  DatabaseExtension,
+  PostgresDatabase,
+  RecordingDataSource,
+  TestDataSources
+}
 import org.apache.pekko.persistence.postgres.util.Schema.Partitioned
 
-import java.sql.PreparedStatement
+import java.sql.{Connection, PreparedStatement}
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.collection.immutable.Seq
@@ -36,11 +41,9 @@ class PartitionedReplayWindowTest
   // The journal under test: windows of 2, then 16 partitions (the default)
   private lazy val dao = new PartitionedJournalDao(database, journalConfig, serialization)
   // The same journal without windows: replays read every partition from the persistence id's first event
-  private lazy val unwindowed = new PartitionedJournalDao(
-    database,
-    new JournalConfig(cfg.withValue("replayPartitionWindows", ConfigValueFactory.fromIterable(List.empty[Int].asJava))),
-    serialization
-  )
+  private lazy val unwindowedConfig =
+    new JournalConfig(cfg.withValue("replayPartitionWindows", ConfigValueFactory.fromIterable(List.empty[Int].asJava)))
+  private lazy val unwindowed = new PartitionedJournalDao(database, unwindowedConfig, serialization)
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -95,6 +98,57 @@ class PartitionedReplayWindowTest
       } finally ps.close()
     }
 
+  // The relation locks (tables, partitions, indexes) a backend holds after `f`, in one transaction: Postgres keeps them
+  // until it ends
+  private def relationLocks(f: Connection => Unit): Int =
+    TestDataSources.withConnection { connection =>
+      connection.setAutoCommit(false)
+      try {
+        f(connection)
+        val rs = connection
+          .createStatement()
+          .executeQuery(
+            "select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'relation' " +
+              "and relation <> 'pg_locks'::regclass"
+          )
+        rs.next()
+        rs.getInt(1)
+      } finally connection.rollback()
+    }
+
+  private def journalPartitions: Int =
+    TestDataSources.withConnection { connection =>
+      val rs = connection
+        .createStatement()
+        .executeQuery("select count(*) from pg_inherits where inhparent = 'journal'::regclass")
+      rs.next()
+      rs.getInt(1)
+    }
+
+  // A journal on a data source of its own, recording the statements it prepares
+  private def withRecordedDao(
+      config: JournalConfig = journalConfig
+  )(f: (PartitionedJournalDao, RecordingDataSource) => Unit): Unit = {
+    val recording = new RecordingDataSource(TestDataSources.simple())
+    val db = PostgresDatabase(
+      recording,
+      ConfigFactory.parseString("db { reader-threads = 2, maxConnections = 4 }"),
+      allowShutdown = true,
+      () => ()
+    )
+    try f(new PartitionedJournalDao(db, config, serialization), recording)
+    finally db.close()
+  }
+
+  private def deleteMetadataRow(pid: String): Unit =
+    TestDataSources.withConnection { connection =>
+      val ps = connection.prepareStatement("delete from journal_metadata where persistence_id = ?")
+      try {
+        ps.setString(1, pid)
+        ps.executeUpdate() shouldBe 1
+      } finally ps.close()
+    }
+
   "A replay" should "read only the last partitions of a persistence id's events, however old the persistence id" in {
     val pid = s"old-${UUID.randomUUID()}"
     write(pid, (1L to 5L).toList)
@@ -103,20 +157,16 @@ class PartitionedReplayWindowTest
     replays(pid, 8, 12, Long.MaxValue, (8L to 12L).toList)
     replays(pid, 1, 12, Long.MaxValue, (1L to 12L).toList)
 
+    val row = TestDataSources.withConnection(dao.statements.journalMetadata(_, pid)).get
     val windowed = partitionsRead(dao.statements.replayedMessagesInWindowSql) { ps =>
       ps.setString(1, pid)
       ps.setLong(2, 8)
       ps.setLong(3, 12)
-      ps.setLong(4, PartitionSize)
-      ps.setLong(5, 1)
-      ps.setLong(6, PartitionSize)
-      ps.setString(7, pid)
-      ps.setLong(8, Long.MinValue)
-      ps.setString(9, pid)
-      ps.setLong(10, Long.MaxValue)
-      ps.setLong(11, 3)
+      ps.setLong(4, (row.maxOrdering / PartitionSize - 1) * PartitionSize)
+      ps.setLong(5, row.maxOrdering)
+      ps.setLong(6, 3)
     }
-    val fromFirstEvent = partitionsRead(dao.statements.replayedMessagesMinOrderingBoundedSql) { ps =>
+    val fromFirstEvent = partitionsRead(dao.statements.messagesMinOrderingBoundedSql) { ps =>
       ps.setString(1, pid)
       ps.setLong(2, 8)
       ps.setLong(3, 12)
@@ -160,6 +210,160 @@ class PartitionedReplayWindowTest
     replays(pid, 4, 11, Long.MaxValue, List(5L, 6L, 9L, 10L, 11L))
     replays(pid, 4, 11, 3, List(5L, 6L, 9L))
     replays(pid, 7, 8, Long.MaxValue, Nil)
+  }
+
+  it should "lock only the partitions it reads, and read the highest sequence number without locking any" in {
+    val old = s"locks-old-${UUID.randomUUID()}"
+    write(old, (1L to 5L).toList)
+    filler(300)
+    write(old, (6L to 12L).toList)
+    val young = s"locks-young-${UUID.randomUUID()}"
+    write(young, (1L to 6L).toList)
+    val partitions = journalPartitions
+    partitions should be >= 30
+
+    val highest = relationLocks(dao.statements.highestSequenceNr(_, old) shouldBe 12L)
+    // The flat layout's statement, which reads the journal in a subquery: planned, so locked, though not run
+    val highestInOneStatement = relationLocks { connection =>
+      val ps = connection.prepareStatement(dao.statements.highestSequenceNrFromMetadataSql)
+      ps.setString(1, old)
+      ps.setString(2, old)
+      ps.executeQuery().close()
+    }
+    // The window of an old persistence id
+    val window = relationLocks { connection =>
+      val row = dao.statements.journalMetadata(connection, old).get
+      val lowest = (row.maxOrdering / PartitionSize - 1) * PartitionSize
+      dao.statements.foreachReplayedInWindow(connection, old, 8, 12, 3, lowest, row.maxOrdering)((_, _, _) => true)
+    }
+    // The statement without window, of a persistence id whose first event is recent: bounded by a parameter, then by
+    // a subquery, as the read journal's statements still are
+    val fromOrdering = relationLocks { connection =>
+      val row = dao.statements.journalMetadata(connection, young).get
+      dao.statements.foreachReplayedFromOrdering(connection, young, 1, 6, 3, row.minOrdering)((_, _, _) => ())
+    }
+    val fromOrderingInSubquery = relationLocks { connection =>
+      val ps = connection.prepareStatement(dao.statements.messagesMinOrderingBoundedSql)
+      ps.setString(1, young)
+      ps.setLong(2, 1)
+      ps.setLong(3, 6)
+      ps.setString(4, young)
+      ps.setLong(5, Long.MinValue)
+      ps.setLong(6, 3)
+      ps.executeQuery().close()
+    }
+    // A partition and its indexes are 4 relations; the partitions created ahead of the writes are above the young
+    // persistence id's events, so that the statement without window reads them too
+    val locks = s"$partitions partitions, locks: highest $highest / $highestInOneStatement, window $window, " +
+      s"without window $fromOrdering / $fromOrderingInSubquery"
+    info(locks)
+    withClue(s"$locks: ") {
+      highest should be <= 6
+      highestInOneStatement should be >= partitions
+      window should be <= 16
+      fromOrdering should be <= 40
+      fromOrderingInSubquery should be >= partitions
+    }
+  }
+
+  it should "send its statements unnamed, so that Postgres plans each with its bounds" in {
+    val pid = s"unnamed-${UUID.randomUUID()}"
+    write(pid, (1L to 4L).toList)
+    TestDataSources.withConnection { connection =>
+      def preparedOnServer(fragment: String): Boolean = {
+        val ps = connection.prepareStatement("select count(*) from pg_prepared_statements where statement like ?")
+        ps.setString(1, s"%$fragment%")
+        val rs = ps.executeQuery()
+        rs.next()
+        try rs.getInt(1) > 0
+        finally ps.close()
+      }
+      val row = dao.statements.journalMetadata(connection, pid).get
+      (1 to 10).foreach { _ =>
+        dao.statements.journalMetadata(connection, pid)
+        dao.statements.foreachReplayedInWindow(connection, pid, 1, 4, 10, row.minOrdering, row.maxOrdering)((_, _, _) =>
+          true
+        )
+        dao.statements.foreachReplayedFromOrdering(connection, pid, 1, 4, 10, row.minOrdering)((_, _, _) => ())
+      }
+      preparedOnServer(""""max_ordering" from "journal_metadata"""") shouldBe false
+      preparedOnServer(""""ordering" >= $4""") shouldBe false
+      // The driver's default for the same statement: prepared on the server after 5 executions
+      (1 to 10).foreach { _ =>
+        val ps = connection.prepareStatement(dao.statements.replayedMessagesInWindowSql)
+        ps.setString(1, pid)
+        ps.setLong(2, 1)
+        ps.setLong(3, 4)
+        ps.setLong(4, row.minOrdering)
+        ps.setLong(5, row.maxOrdering)
+        ps.setLong(6, 10)
+        ps.executeQuery().close()
+        ps.close()
+      }
+      preparedOnServer(""""ordering" <= $5""") shouldBe true
+    }
+  }
+
+  it should "take the journal metadata row the highest sequence number read looked up, or look it up" in {
+    val pid = s"handoff-${UUID.randomUUID()}"
+    write(pid, (1L to 5L).toList)
+    filler(300)
+    write(pid, (6L to 8L).toList)
+    withRecordedDao() { (recorded, recording) =>
+      val metadataSql = recorded.statements.journalMetadataSql.toString
+      val windowSql = recorded.statements.replayedMessagesInWindowSql.toString
+      val fallbackSql = recorded.statements.replayedMessagesFromOrderingSql.toString
+
+      // A recovery: the highest sequence number, then the replay from it, which reads its events in the first window
+      recording.clear()
+      recorded.highestSequenceNr(pid, 6).futureValue shouldBe 8L
+      replay(recorded, pid, 6, 8, Long.MaxValue) shouldBe List(6L, 7L, 8L)
+      recording.preparedSql shouldBe List(metadataSql, windowSql)
+
+      // A replay alone looks the row up
+      recording.clear()
+      replay(recorded, pid, 6, 8, Long.MaxValue) shouldBe List(6L, 7L, 8L)
+      recording.preparedSql shouldBe List(metadataSql, windowSql)
+
+      // Events written after the row was read: beyond its bounds, read on without window (batches of 3: 6 to 8 in
+      // the first window, then 9 and 10 in neither)
+      recorded.highestSequenceNr(pid, 6).futureValue shouldBe 8L
+      write(pid, (9L to 10L).toList)
+      recording.clear()
+      replay(recorded, pid, 6, Long.MaxValue, Long.MaxValue) shouldBe (6L to 10L).toList
+      recording.preparedSql shouldBe List(windowSql, windowSql, windowSql, fallbackSql)
+
+      // Without a journal metadata row: the highest sequence number from the journal, the replay without window
+      deleteMetadataRow(pid)
+      recording.clear()
+      recorded.highestSequenceNr(pid, 1).futureValue shouldBe 10L
+      replay(recorded, pid, 1, 10, Long.MaxValue) shouldBe (1L to 10L).toList
+      recording.preparedSql shouldBe
+        List(metadataSql, recorded.statements.highestSequenceNrSql.toString) ++ List.fill(4)(fallbackSql)
+      recording.clear()
+      replay(recorded, pid, 4, 10, Long.MaxValue) shouldBe (4L to 10L).toList
+      recording.preparedSql shouldBe metadataSql :: List.fill(3)(fallbackSql)
+    }
+    replays(pid, 1, 10, Long.MaxValue, (1L to 10L).toList)
+  }
+
+  it should "bound a replay without windows by the min_ordering of the row the highest sequence number read" in {
+    val pid = s"unwindowed-${UUID.randomUUID()}"
+    filler(300)
+    write(pid, (1L to 6L).toList)
+    withRecordedDao(unwindowedConfig) { (recorded, recording) =>
+      val metadataSql = recorded.statements.journalMetadataSql.toString
+      val fallbackSql = recorded.statements.replayedMessagesFromOrderingSql.toString
+      recording.clear()
+      recorded.highestSequenceNr(pid, 1).futureValue shouldBe 6L
+      replay(recorded, pid, 1, 6, Long.MaxValue) shouldBe (1L to 6L).toList
+      // two batches of 3, each bounded by the row's min_ordering
+      recording.preparedSql shouldBe List(metadataSql, fallbackSql, fallbackSql)
+      // a replay alone looks the row up
+      recording.clear()
+      replay(recorded, pid, 1, 6, Long.MaxValue) shouldBe (1L to 6L).toList
+      recording.preparedSql shouldBe List(metadataSql, fallbackSql, fallbackSql)
+    }
   }
 
   it should "deliver the same events as without windows, whatever the orderings, gaps and deletions" in {

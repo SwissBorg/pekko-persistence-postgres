@@ -242,6 +242,17 @@ What to check:
   window from the first missing one. A persistence id whose `ordering` does not grow with the sequence number (0.9.x
   wrote the batches of one persistence id in parallel) or whose sequence numbers have gaps (rejected writes, deleted
   events) replays correctly, at the cost of one statement per window that misses.
+- The bounds of those replays are parameters: the persistence id's journal metadata row, which the highest sequence
+  number read of the recovery looked up just before (or, when the replay does not find it, a lookup in its first
+  batch), gives the windows and the `min_ordering` of the statement without window. Postgres then plans each
+  statement with the bounds and leaves the partitions outside them out of the plan, so that it opens and locks only
+  those it reads. Bounds that a statement computes itself, as 0.9.x's `min_ordering` subquery, only let Postgres skip
+  partitions as it runs the statement, after it opened and locked every partition and index; past 16 locks a backend
+  takes them in the shared lock table, where concurrent replays and reads wait on each other (`LWLock:LockManager`).
+  These statements, and the journal metadata lookup, are sent unnamed (pgjdbc's `prepareThreshold` 0 for them alone),
+  so that Postgres plans each execution with its values rather than switching to a generic plan, which holds every
+  partition; a `plan_cache_mode = force_generic_plan` would still force one. The read journal's windows still compute
+  their bounds in the statement.
 - The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
   `PartitionedReadJournalDao` and `use-journal-metadata`) read windows of partitions the same way
   (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did). The statement of a window also reads the
@@ -291,8 +302,9 @@ Some change by design, to save round trips, and start new series:
   highest sequence number of the flat layouts with journal metadata is one `coalesce` statement;
 - with journal metadata, the partitioned layout's highest sequence number reads the journal metadata row (a series of
   its own, with the replays that look it up), then `max(sequence_number)` only without a row;
-- with journal metadata, a replay of the partitioned layout first runs the statement of its window of partitions, a
-  series of its own, and the `min_ordering` statement only for the replays that the windows miss; the read journal's
+- with journal metadata, a replay of the partitioned layout first runs the statement of its window of partitions, and
+  the statement bounded from `min_ordering` only for the replays that the windows miss, both with the bounds as
+  parameters (series of their own); the read journal's
   events by persistence id likewise, its window statement (a series of its own) replacing the lookup of the journal
   metadata's orderings;
 - the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads

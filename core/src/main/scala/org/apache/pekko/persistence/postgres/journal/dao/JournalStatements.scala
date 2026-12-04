@@ -122,24 +122,18 @@ final class JournalStatements(
       sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and ${quote(columns.ordering)} >= ? " ++
       sql"order by $sequenceNumber limit ?"
 
-  /** `persistence_id, from sequence number, to sequence number, partition size, partitions before the last one,
-    * partition size, persistence_id, lowest ordering otherwise, persistence_id, highest ordering otherwise, limit`:
-    * [[replayedMessagesSql]] with `ordering` bounded to a window of the partitions of the persistence id's last events,
-    * from the journal metadata table: from the start of the partition of its `max_ordering`, some partitions back (not
-    * below its `min_ordering`), up to its `max_ordering`. Postgres skips the partitions outside the window, however old
-    * the persistence id. The bounds come from the same snapshot as the events, so `max_ordering` bounds them all;
-    * events below the window are left out, which the replay checks for (see [[BaseByteArrayJournalDao]]). Without a
-    * journal metadata row, the last two parameters bound nothing (`Long.MinValue`, `Long.MaxValue`).
+  /** `persistence_id, from sequence number, to sequence number, lowest ordering, highest ordering, limit`:
+    * [[replayedMessagesSql]] with `ordering` bounded to a window of the partitions of the persistence id's last events:
+    * from the start of the partition of its `max_ordering`, some partitions back (not below its `min_ordering`), up to
+    * its `max_ordering`. The bounds are parameters, so that a custom plan leaves out the partitions outside the window,
+    * however old the persistence id, and the statement opens and locks only those in it. Events below the window are
+    * left out, which the replay checks for (see [[BaseByteArrayJournalDao]]).
     */
   val replayedMessagesInWindowSql: Sql = {
     val ordering = quote(columns.ordering)
-    val metadataPersistenceId = quote(metadataColumns.persistenceId)
-    val maxOrdering = quote(metadataColumns.maxOrdering)
     sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
-      sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and $ordering >= coalesce((select " ++
-      sql"greatest(${quote(metadataColumns.minOrdering)}, ($maxOrdering / ? - ?) * ?) from $metadata where " ++
-      sql"$metadataPersistenceId = ? limit 1), ?) and $ordering <= coalesce((select $maxOrdering from $metadata " ++
-      sql"where $metadataPersistenceId = ? limit 1), ?) order by $sequenceNumber limit ?"
+      sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and $ordering >= ? and $ordering <= ? " ++
+      sql"order by $sequenceNumber limit ?"
   }
 
   /** `persistence_id, to sequence number`: marks the events of a persistence id up to a sequence number as deleted
@@ -274,9 +268,8 @@ final class JournalStatements(
     } finally ps.close()
   }
 
-  /** As [[foreachReplayed]], with `ordering` bounded to the window of [[replayedMessagesInWindowSql]]: the last
-    * `partitions` partitions of `partitionSize` orderings up to the persistence id's last event. Hands the rows to `f`
-    * until it returns false, and leaves the rest unread.
+  /** As [[foreachReplayed]], with `ordering` from `lowestOrdering` to `highestOrdering`
+    * ([[replayedMessagesInWindowSql]]). Hands the rows to `f` until it returns false, and leaves the rest unread.
     *
     * @return
     *   the number of rows `f` accepted
@@ -287,22 +280,17 @@ final class JournalStatements(
       fromSequenceNr: Long,
       toSequenceNr: Long,
       limit: Long,
-      partitionSize: Long,
-      partitions: Int
+      lowestOrdering: Long,
+      highestOrdering: Long
   )(f: (Long, Array[Byte], String) => Boolean): Int = {
-    val ps = Jdbc.prepare(connection, replayedMessagesInWindowSql)
+    val ps = prepareCustomPlanned(connection, replayedMessagesInWindowSql)
     try {
       ps.setString(1, persistenceId)
       ps.setLong(2, fromSequenceNr)
       ps.setLong(3, toSequenceNr)
-      ps.setLong(4, partitionSize)
-      ps.setLong(5, partitions - 1L)
-      ps.setLong(6, partitionSize)
-      ps.setString(7, persistenceId)
-      ps.setLong(8, Long.MinValue)
-      ps.setString(9, persistenceId)
-      ps.setLong(10, Long.MaxValue)
-      ps.setLong(11, limit)
+      ps.setLong(4, lowestOrdering)
+      ps.setLong(5, highestOrdering)
+      ps.setLong(6, limit)
       val rs = ps.executeQuery()
       try {
         val rows = driverResultSet(rs)

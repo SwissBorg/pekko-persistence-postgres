@@ -6,17 +6,19 @@ import org.apache.pekko.persistence.postgres.journal.dao.JournalStatements.Journ
 import java.util.concurrent.atomic.AtomicReferenceArray
 
 /** Hands the journal metadata row that the highest sequence number read of a recovery looked up to the replay that
-  * follows it, so that the replay has its `min_ordering` bound without a statement of its own (see
+  * follows it, so that the replay has its partition bounds and its `min_ordering` without a statement of its own (see
   * [[BaseByteArrayJournalDao]]). Pekko runs the two as separate calls, the replay with only the sequence numbers.
   *
   * A fixed number of slots, chosen by the hash of the persistence id: a slot holds the last row put for any persistence
   * id that maps to it, and a replay takes it only if it is its own persistence id's. A miss (another persistence id put
   * its row in the slot meanwhile, or no read came before the replay) costs the replay the statement it saves otherwise.
   * Nothing is kept for longer than the next row put in the slot, so that recoveries without replay (a `Recovery.none`,
-  * say) leave nothing behind. A row taken late, out of date, costs nothing: the journal metadata trigger only ever
-  * lowers `min_ordering` (LEAST), so a row read earlier is above the current value only if events of the persistence id
-  * were inserted since with a lower ordering, and none are while its recovery runs (the persistent actor writes nothing
-  * until it completed); a replay is always preceded by the read of its own recovery, which replaces the row.
+  * say) leave nothing behind. A row taken late, out of date, costs no events. Its `min_ordering` is still a lower bound:
+  * the journal metadata trigger only ever lowers it (LEAST), so a row read earlier is above the current value only if
+  * events of the persistence id were inserted since with a lower ordering, and none are while its recovery runs (the
+  * persistent actor writes nothing until it completed); a replay is always preceded by the read of its own recovery,
+  * which replaces the row. Its `max_ordering` may be below events written since, which the replay reads on at, as at
+  * any event a window leaves out: that costs speed only.
   */
 final private[dao] class ReplayMetadataCache(slotCount: Int) {
   require(slotCount > 0 && Integer.bitCount(slotCount) == 1, s"slotCount must be a power of 2, not $slotCount")
