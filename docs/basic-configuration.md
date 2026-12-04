@@ -84,7 +84,7 @@ pool, and the threads the plugin runs on it. Every key is optional; the defaults
 | `driver`, `dataSourceClass`, `keepaliveTime`, `connectionTestQuery`, `connectionInitSql`, `catalog`, `schema`, `transactionIsolation`, `readOnly`, `registerMbeans`, `exceptionOverrideClassName`, `isolateInternalQueries`, `allowPoolSuspension` | | passed to HikariCP when set |
 | `pin-connections` | off | the lanes and readers borrow a connection for each operation (a lane: for each batch); on: they keep their connections |
 | `writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal (at most the pool minus one) |
-| `reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads (started on demand) |
+| `reader-threads` | 8; with pinned connections, at most what the writer lanes leave of the pool | most reader threads (started on demand); borrowing threads beyond the pool wait for a connection, with a warning when configured counts lead to that |
 | `queueSize` | 10000 | most reads waiting for a reader thread: a read is rejected at once beyond that |
 | `connection-keepalive-interval` | 10 s | an idle pinned connection is checked this often, off the critical path |
 | `max-pinned-connection-lifetime` | 5 min (at most half of `maxLifetime`) | a pinned connection is replaced after that long, right after its last use |

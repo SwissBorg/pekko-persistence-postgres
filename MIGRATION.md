@@ -122,7 +122,7 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 |---|---|---|
 | `db.pin-connections` | off | the lanes and readers borrow a connection for each operation, as 0.9.x did; on: they keep their connections |
 | `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections), at most the pool minus 1 | writer lanes of the journal |
-| `db.reader-threads` | 8, at most what the writer lanes leave of the pool | most reader threads, started on demand |
+| `db.reader-threads` | 8; with pinned connections, at most what the writer lanes leave of the pool | most reader threads, started on demand |
 | `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
 | `db.max-pinned-connection-lifetime` | 5 min, at most half of `maxLifetime` | a pinned connection is replaced after that long |
 | `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |

@@ -126,6 +126,19 @@ final class PostgresDatabase private (
         )
     }
 
+  // Threads that borrow a connection per operation beyond the pool's size wait for one, up to the pool's
+  // connectionTimeout, and then fail. Reported for configured counts only: the defaults are documented as such.
+  if (!pinsConnections && (settings.writerLanes.isDefined || settings.readerThreads.isDefined))
+    poolSize.foreach { size =>
+      val readers = readerThreadCount(withLanes = true)
+      if (writerLaneCount + readers > size)
+        log.warn(
+          s"$this: its $writerLaneCount writer lanes and up to $readers reader threads may borrow more connections " +
+            s"than its pool of $size holds: beyond it, they wait for one up to the pool's connectionTimeout. Lower " +
+            "writer-lanes or reader-threads, or enlarge the pool."
+        )
+    }
+
   // Once per database, so once per plugin unless plugins share it: the legacy keys this configuration still relies on
   settings.legacyFallback.foreach(fallback => log.warn(s"$this: ${fallback.message}"))
 

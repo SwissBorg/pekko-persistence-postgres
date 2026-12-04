@@ -273,10 +273,12 @@ object DatabaseSettings {
     def setInDb(key: String): Boolean =
       if (key.startsWith("properties.")) db.hasPath(s"properties.\"${key.stripPrefix("properties.")}\"")
       else namesOf(key).exists(db.hasPath)
+    def readByPlugin(key: String): Boolean = key.startsWith("properties.") || PluginDbKeys.contains(key)
+    // A provider's key set in both blocks is not unused: which block the provider reads it from is the provider's
+    // choice (one may read its pool settings from slick.db as long as its connection is there)
     val (dbUnused, dbSet) =
-      dbKeys.partition(key => IgnoredLegacyDbKeys.contains(key) || setInDb(key))
-    val (dbRead, forProvider) =
-      dbSet.partition(key => key.startsWith("properties.") || PluginDbKeys.contains(key))
+      dbKeys.partition(key => IgnoredLegacyDbKeys.contains(key) || (readByPlugin(key) && setInDb(key)))
+    val (dbRead, forProvider) = dbSet.partition(readByPlugin)
     // jndiName and jndiDbName may also sit in the slick block itself, where the db block wins
     val jndi = List("jndiName", "jndiDbName").filter(key => legacy.hasPath(key))
     val (jndiUnused, jndiRead) = jndi.partition(key => db.hasPath(key))

@@ -369,40 +369,68 @@ class DatabaseSettingsSpec extends SimpleSpec {
     fallback.message should not include "secret-value"
   }
 
-  it should "be logged once when the database is created" in {
+  it should "not report a provider's key as unused when the db block sets it too" in {
+    // A provider may read its pool settings from slick.db while its connection is there: slick.db.hikari is then the
+    // block in use, db.hikari the one it ignores
+    val fallback = DatabaseSettings(
+      ConfigFactory.parseString(
+        "db { writer-lanes = 4, hikari.maximum-pool-size = 20 }, " +
+          "slick.db { connection.database = journal, hikari.maximum-pool-size = 10 }"
+      )
+    ).legacyFallback.get
+    fallback.keysForProvider shouldBe List("slick.db.connection", "slick.db.hikari")
+    fallback.keysUnused shouldBe Nil
+  }
+
+  // The warnings PostgresDatabase logs while `f` runs, whatever the test logging configuration filters
+  private def databaseWarnings(f: => Unit): List[String] = {
     import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
     import ch.qos.logback.classic.spi.ILoggingEvent
     import ch.qos.logback.core.read.ListAppender
     val logger = org.slf4j.LoggerFactory.getLogger(classOf[PostgresDatabase]).asInstanceOf[LogbackLogger]
     val appender = new ListAppender[ILoggingEvent]
     appender.start()
-    // whatever the test logging configuration filters
     val level = logger.getLevel
     logger.setLevel(Level.WARN)
     logger.addAppender(appender)
     try {
-      val config = ConfigFactory.parseString("db.maxConnections = 4, slick.db { url = a, user = u }")
-      val db = PostgresDatabase(TestDataSources.simple(), config, allowShutdown = true, () => ())
-      db.close()
-      val warnings = appender.list.toArray(Array.empty[ILoggingEvent]).toList.filter(_.getLevel == Level.WARN)
-      val legacy = warnings.map(_.getFormattedMessage).filter(_.contains("legacy slick block"))
-      legacy should have size 1
-      legacy.head should include("slick.db.url, slick.db.user")
-      // nothing for a configuration without a slick block
-      appender.list.clear()
-      PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString("db.maxConnections = 4"), true, () => ())
-        .close()
+      f
       appender.list
         .toArray(Array.empty[ILoggingEvent])
         .toList
+        .filter(_.getLevel == Level.WARN)
         .map(_.getFormattedMessage)
-        .filter(
-          _.contains("legacy slick block")
-        ) shouldBe empty
     } finally {
       logger.detachAppender(appender)
       logger.setLevel(level)
     }
+  }
+
+  private def createAndClose(config: String): Unit =
+    PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString(config), allowShutdown = true, () => ())
+      .close()
+
+  it should "be logged once when the database is created" in {
+    val legacy = databaseWarnings(createAndClose("db.maxConnections = 4, slick.db { url = a, user = u }"))
+      .filter(_.contains("legacy slick block"))
+    legacy should have size 1
+    legacy.head should include("slick.db.url, slick.db.user")
+    // nothing for a configuration without a slick block
+    databaseWarnings(createAndClose("db.maxConnections = 4")).filter(_.contains("legacy slick block")) shouldBe empty
+  }
+
+  "A database whose threads borrow their connections" should "warn when the configured lanes and readers exceed its pool" in {
+    def oversubscribed(config: String): List[String] =
+      databaseWarnings(createAndClose(config)).filter(_.contains("may borrow more connections"))
+    val warnings = oversubscribed("db { maxConnections = 10, writer-lanes = 4 }")
+    warnings should have size 1
+    warnings.head should include("4 writer lanes and up to 8 reader threads")
+    oversubscribed("db { maxConnections = 10, reader-threads = 12 }") should have size 1
+    // within the pool, or the defaults (documented as they are)
+    oversubscribed("db { maxConnections = 10, writer-lanes = 2 }") shouldBe empty
+    oversubscribed("db { maxConnections = 4 }") shouldBe empty
+    // pinned threads are capped at the pool instead
+    oversubscribed("db { maxConnections = 10, writer-lanes = 4, pin-connections = on }") shouldBe empty
   }
 }
 

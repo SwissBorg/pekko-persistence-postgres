@@ -54,10 +54,10 @@ it is healthy with `db.pin-connections = on` (see [Pinned connections](#pinned-c
 
 ## Reader threads
 
-Everything else runs on reader threads (`db.reader-threads`; by default 8, at most what the lanes leave of the pool
-while they run): replays and highest sequence numbers, snapshot loads, saves and deletes, tag lookups and inserts,
-journal deletes and in-place updates, and the read journal's queries. A database that never runs lanes (the snapshot
-store's own, say) gives its readers the whole pool; when the lanes start after the readers (a shared database whose
+Everything else runs on reader threads (`db.reader-threads`; by default 8, and with pinned connections at most what
+the lanes leave of the pool while they run): replays and highest sequence numbers, snapshot loads, saves and
+deletes, tag lookups and inserts, journal deletes and in-place updates, and the read journal's queries. A database
+that never runs lanes (the snapshot store's own, say) gives its readers the whole pool; when the lanes start after the readers (a shared database whose
 snapshot store started first), the readers above the new limit stop as soon as they are idle.
 
 - Readers start on demand. With pinned connections, a database only pins as many connections as it had concurrent
