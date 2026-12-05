@@ -50,18 +50,14 @@ class FlatJournalDao(val database: PostgresDatabase, val journalConfig: JournalC
   }
 
   private def submit(persistenceId: String, rows: Seq[JournalRow], result: Seq[Try[Unit]]): Future[Seq[Try[Unit]]] = {
-    val lanes = database.writerLanes
     val bufferSize = journalConfig.daoConfig.bufferSize
-    if (lanes.queued(persistenceId) >= bufferSize)
+    val job = new JournalWriteJob(rows, result, rowsWriter)
+    if (database.writerLanes.trySubmit(persistenceId, job, bufferSize)) job.future
+    else
       Future.failed(
         new Exception(
           s"Failed to enqueue journal row batch write, the queue buffer was full ($bufferSize elements) please check the postgres-journal.bufferSize setting"
         )
       )
-    else {
-      val job = new JournalWriteJob(rows, result, rowsWriter)
-      lanes.submit(persistenceId, job)
-      job.future
-    }
   }
 }

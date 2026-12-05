@@ -4,7 +4,7 @@ import org.slf4j.{Logger, LoggerFactory}
 
 import java.sql.Connection
 import java.util.concurrent.{ConcurrentLinkedQueue, LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, LongAdder}
 import javax.sql.DataSource
 import scala.concurrent.{Future, Promise}
 import scala.util.control.NonFatal
@@ -46,6 +46,13 @@ final class ReaderPool private[db] (
   @volatile private var limit: Int = math.max(1, initialLimit)
   @volatile private var running = true
 
+  // The readers' figures, for stats: several reader threads add to them
+  private val tasks = new LongAdder()
+  private val failedTasks = new LongAdder()
+  private val busyNanos = new LongAdder()
+  private val queueWaitNanos = new LongAdder()
+  private val rejected = new LongAdder()
+
   /** Runs `read` on a reader thread with its pinned connection. The future completes on that thread: keep the
     * transformations of its result cheap or move them to another execution context. A read must not block waiting for
     * another read of the same pool.
@@ -53,11 +60,12 @@ final class ReaderPool private[db] (
   def run[A](read: Connection => A): Future[A] = {
     val task = new Task[A](read)
     if (!running) task.promise.tryFailure(stopped())
-    else if (queue.size() >= maxQueued)
+    else if (queue.size() >= maxQueued) {
+      rejected.increment()
       task.promise.tryFailure(
         new RejectedExecutionException(s"$name: $maxQueued reads are already waiting for a reader (db.queueSize)")
       )
-    else {
+    } else {
       queue.offer(task)
       // A read queued by a reader thread (typically from the completion of the previous read of a recovery) waits for
       // that reader, which is about to be free, rather than starting another one: consecutive reads stay on one
@@ -73,6 +81,20 @@ final class ReaderPool private[db] (
 
   /** The reader threads running. */
   def startedThreads: Int = started.get()
+
+  /** The readers' figures, for metrics (see [[DatabaseStats]]). */
+  def stats: ReaderStats =
+    new ReaderStats(
+      limit,
+      started.get(),
+      idle.get(),
+      queue.size(),
+      tasks.sum(),
+      failedTasks.sum(),
+      busyNanos.sum(),
+      queueWaitNanos.sum(),
+      rejected.sum()
+    )
 
   /** Lowers (or raises) the most reader threads: readers above the new limit stop when they are next idle. */
   private[db] def limitTo(maxThreads: Int): Unit = {
@@ -159,7 +181,14 @@ final class ReaderPool private[db] (
               finally idle.decrementAndGet()
             if (task eq null) pinned.maintain(System.nanoTime())
             else if (task eq RetireSignal) retired = retire()
-            else if (task ne StopSignal) runTask(task)
+            else if (task ne StopSignal) {
+              val start = System.nanoTime()
+              queueWaitNanos.add(start - task.queuedAt)
+              val succeeded = runTask(task)
+              busyNanos.add(System.nanoTime() - start)
+              tasks.increment()
+              if (!succeeded) failedTasks.increment()
+            }
           } catch {
             case t: Throwable =>
               log.error(s"$name-reader-$index failed to maintain its connection, it borrows another one", t)
@@ -173,14 +202,15 @@ final class ReaderPool private[db] (
       }
     }
 
-    private def runTask[A](task: Task[A]): Unit = {
+    // Whether the read succeeded
+    private def runTask[A](task: Task[A]): Boolean = {
       val connection =
         try pinned.get()
         catch {
           case t: Throwable =>
             task.promise.tryFailure(t)
             if (!NonFatal(t)) log.error(s"$name-reader-$index failed to borrow a connection with a fatal error", t)
-            return
+            return false
         }
       var reusable = true
       try {
@@ -194,6 +224,7 @@ final class ReaderPool private[db] (
         val rotate = beforeCompletion(reusable, now)
         task.promise.trySuccess(result)
         if (rotate) pinned.afterUse(now)
+        true
       } catch {
         case t: Throwable =>
           if (DbErrors.mustReplaceConnection(t) || !leftInAutoCommit(connection)) {
@@ -205,6 +236,7 @@ final class ReaderPool private[db] (
           task.promise.tryFailure(t)
           if (rotate) pinned.afterUse(now)
           if (!NonFatal(t)) log.error(s"$name-reader-$index failed a read with a fatal error", t)
+          false
       }
     }
 
@@ -233,6 +265,8 @@ private[db] object ReaderPool {
 
   final private class Task[A](val read: Connection => A) {
     val promise: Promise[A] = Promise[A]()
+    // When the read was submitted (System.nanoTime), for the queue wait
+    val queuedAt: Long = System.nanoTime()
   }
 
   private val StopSignal: Task[Unit] = new Task[Unit](_ => ())

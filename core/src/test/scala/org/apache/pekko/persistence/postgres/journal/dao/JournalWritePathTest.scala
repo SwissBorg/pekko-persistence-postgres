@@ -5,6 +5,7 @@ import com.typesafe.config.ConfigValueFactory
 import io.circe.Json
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
+import org.apache.pekko.persistence.postgres.config.JournalConfig
 import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, Jdbc, PostgresDatabase, Sql, TestDataSources}
 import org.apache.pekko.persistence.postgres.db.Sql.sql
 import org.apache.pekko.persistence.postgres.util.Schema
@@ -98,6 +99,23 @@ class FlatJournalWritePathTest extends SharedActorSystemTestSpec("plain-applicat
     result.map(_.isSuccess) shouldBe List(true, false, true)
     TestDataSources.queryLongs(s"select sequence_number from journal where persistence_id = '$pid' order by 1") shouldBe
       List(1L, 3L)
+  }
+
+  it should "refuse a write while postgres-journal.bufferSize writes wait on its lane, and count it" in {
+    val refusing = new FlatJournalDao(
+      database,
+      new JournalConfig(cfg.withValue("bufferSize", ConfigValueFactory.fromAnyRef(0))),
+      serialization
+    )
+    val pid = s"full-${UUID.randomUUID()}"
+    val lane = database.writerLanes.laneOf(pid)
+    val before = database.stats.lanes(lane).rejectedJobs
+    refusing
+      .asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e1", 1L, pid))))
+      .failed
+      .futureValue
+      .getMessage should include("postgres-journal.bufferSize")
+    database.stats.lanes(lane).rejectedJobs shouldBe before + 1
   }
 }
 

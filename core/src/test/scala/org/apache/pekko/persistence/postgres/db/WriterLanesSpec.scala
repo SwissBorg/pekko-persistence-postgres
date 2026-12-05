@@ -411,4 +411,59 @@ class WriterLanesSpec extends SimpleSpec {
     lanes.threads.exists(_.isAlive) shouldBe false
     queued.future.failed.futureValue shouldBe an[Exception]
   }
+
+  "Writer lanes' stats" should "count the batches, jobs and weight written, the time busy and the time jobs waited" in {
+    withLanes(simple(), lanes = 2) { lanes =>
+      lanes.stats.map(_.index) shouldBe Vector(0, 1)
+      val writer = new TestWriter(maxBatchWeight = 100)
+      val blocker = new TestJob("blocker", Seq(1L), writer, sleepMillis = 300)
+      val lane = lanes.laneOf("blocker")
+      lanes.submit("blocker", blocker)
+      eventually(lanes.stats(lane).inFlightJobs shouldBe 1)
+      // 5 jobs of 2 rows queued on the same lane behind the batch that sleeps 300 ms
+      val jobs = (1 to 5).map(i => new TestJob("pid", Seq(10L * i, 10L * i + 1), writer))
+      jobs.foreach(job => lanes.submit("blocker", job))
+      lanes.stats(lane).queuedJobs shouldBe 5
+      (blocker +: jobs).foreach(_.future.futureValue)
+      eventually(lanes.stats(lane).inFlightJobs shouldBe 0)
+      val stats = lanes.stats(lane)
+      (stats.queuedJobs, stats.batches, stats.failedBatches, stats.jobs, stats.weight) shouldBe (0, 2L, 0L, 6L, 11L)
+      stats.busyNanos should be >= 300.millis.toNanos
+      // the 5 jobs waited for the first batch to end
+      stats.queueWaitNanos should be >= 5 * 150.millis.toNanos
+      val other = lanes.stats(1 - lane)
+      (other.batches, other.jobs, other.busyNanos, other.queueWaitNanos) shouldBe (0L, 0L, 0L, 0L)
+    }
+  }
+
+  it should "count the failed batches" in {
+    withLanes(simple(), lanes = 1) { lanes =>
+      val writer = new TestWriter(maxBatchWeight = 100)
+      val first = new TestJob("pid", Seq(1L), writer)
+      lanes.submit("pid", first)
+      first.future.futureValue
+      val duplicate = new TestJob("pid", Seq(1L), writer)
+      lanes.submit("pid", duplicate)
+      duplicate.future.failed.futureValue shouldBe a[SQLException]
+      eventually(lanes.stats(0).batches shouldBe 2L)
+      (lanes.stats(0).failedBatches, lanes.stats(0).jobs) shouldBe (1L, 2L)
+    }
+  }
+
+  it should "refuse a job when as many jobs wait on its lane as allowed, and count it" in {
+    withLanes(simple(), lanes = 1) { lanes =>
+      val writer = new TestWriter(maxBatchWeight = 100)
+      val blocker = new TestJob("blocker", Seq(1L), writer, sleepMillis = 300)
+      lanes.submit("blocker", blocker)
+      eventually(lanes.stats(0).inFlightJobs shouldBe 1)
+      val queued = (1 to 2).map(i => new TestJob("pid", Seq(i.toLong), writer))
+      queued.map(job => lanes.trySubmit("pid", job, maxQueued = 2)) shouldBe List(true, true)
+      val refused = new TestJob("pid", Seq(3L), writer)
+      lanes.trySubmit("pid", refused, maxQueued = 2) shouldBe false
+      lanes.stats(0).rejectedJobs shouldBe 1L
+      (blocker +: queued).foreach(_.future.futureValue)
+      refused.future.isCompleted shouldBe false
+      rowsOf("pid") shouldBe List(1L, 2L)
+    }
+  }
 }

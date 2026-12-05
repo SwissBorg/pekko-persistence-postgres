@@ -144,6 +144,20 @@ final class PostgresDatabase private (
 
   private def threadNamePrefix: String = s"pekko-persistence-postgres-$name-$id"
 
+  /** A snapshot of the figures of the writer lanes and the readers, for metrics: queue depths, threads, throughput,
+    * time busy and time waited (see [[DatabaseStats]]). Cheap, and never starts the lanes or the readers: before they
+    * start, no lanes, and readers at zero.
+    */
+  def stats: DatabaseStats = {
+    val startedLanes = lanes
+    val startedReaders = readerPool
+    new DatabaseStats(
+      if (startedLanes eq null) IndexedSeq.empty else startedLanes.stats,
+      if (startedReaders ne null) startedReaders.stats
+      else new ReaderStats(readerThreadCount, 0, 0, 0, 0L, 0L, 0L, 0L, 0L)
+    )
+  }
+
   /** The writer lanes, started on first use. */
   def writerLanes: WriterLanes = {
     val started = lanes

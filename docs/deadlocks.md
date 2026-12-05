@@ -125,6 +125,22 @@ Consequences for the pool configuration, with pinned connections:
 - The pool should belong to the plugin: pinned connections are kept while idle, so an application sharing the pool
   has the connections the plugin's threads do not pin.
 
+## Metrics
+
+`PostgresDatabase.stats` returns a snapshot of the lanes and readers, cheap enough to read on every scrape, and never
+starts them. A metrics registry reads it the way it reads its connection pool's figures (HikariCP's `PoolStats`):
+
+- per lane: the jobs waiting and in flight, and since the lanes started, the batches, failed batches, jobs and rows
+  written, the time spent writing, the time jobs waited in the queue, and the jobs refused because
+  `postgres-journal.bufferSize` jobs were already waiting;
+- for the readers: their limit, how many run and how many are idle, the reads waiting, and since the readers started,
+  the reads run and failed, the time spent running them, the time reads waited, and the reads refused because
+  `db.queueSize` reads were already waiting.
+
+The time spent working per second is a lane's utilisation (1 for a lane that is always busy), or the readers' summed
+over all of them; the time waited over the jobs or reads gives the mean wait. A lane close to 1, or waits growing with
+the queue, means writes or reads are queued faster than the database answers them.
+
 ## Deadlocks
 
 No thread of the plugin waits for another one while it holds a connection: a lane only waits for the database, and a

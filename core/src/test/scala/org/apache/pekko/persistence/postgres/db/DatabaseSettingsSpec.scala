@@ -3,7 +3,9 @@ package org.apache.pekko.persistence.postgres.db
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.persistence.postgres.SimpleSpec
 
+import scala.concurrent.Await
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 class DatabaseSettingsSpec extends SimpleSpec {
 
@@ -431,6 +433,25 @@ class DatabaseSettingsSpec extends SimpleSpec {
     oversubscribed("db { maxConnections = 4 }") shouldBe empty
     // pinned threads are capped at the pool instead
     oversubscribed("db { maxConnections = 10, writer-lanes = 4, pin-connections = on }") shouldBe empty
+  }
+
+  "A database's stats" should "report no lanes and the readers at zero before they start, without starting them" in {
+    val db = PostgresDatabase(
+      TestDataSources.simple(),
+      ConfigFactory.parseString("db { poolName = stats-test, maxConnections = 6, reader-threads = 3 }"),
+      allowShutdown = true,
+      () => ()
+    )
+    try {
+      val before = db.stats
+      before.lanes shouldBe empty
+      (before.readers.maxThreads, before.readers.startedThreads, before.readers.tasks) shouldBe (3, 0, 0L)
+      Thread.getAllStackTraces.keySet.asScala.exists(_.getName.contains("-stats-test-")) shouldBe false
+      Await.result(db.readers.run(_ => 1), 10.seconds) shouldBe 1
+      db.writerLanes
+      eventually(db.stats.readers.tasks shouldBe 1L)
+      db.stats.lanes.map(_.index) shouldBe (0 until db.writerLaneCount)
+    } finally db.close()
   }
 }
 

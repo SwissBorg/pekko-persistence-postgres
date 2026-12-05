@@ -4,6 +4,7 @@ import org.slf4j.{Logger, LoggerFactory}
 
 import java.sql.Connection
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 import javax.sql.DataSource
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
@@ -44,6 +45,9 @@ abstract class LaneJob {
 
   /** Fails the job, unless it is already completed. */
   def fail(cause: Throwable): Unit
+
+  // When the job was queued (System.nanoTime), for the lane's queue wait: written before the queue hands it to the lane
+  private[db] var queuedAt: Long = 0L
 }
 
 /** The journal's writer lanes.
@@ -82,6 +86,23 @@ final class WriterLanes private[db] (
   /** Queues a job on the lane of `key`. The job is completed on the lane thread. */
   def submit(key: String, job: LaneJob): Unit = lanes(laneOf(key)).submit(job)
 
+  /** Queues a job on the lane of `key` unless `maxQueued` jobs or more already wait on it (not counting the batch being
+    * written): then returns false, counts a rejected job and leaves the job uncompleted.
+    */
+  def trySubmit(key: String, job: LaneJob, maxQueued: Int): Boolean = {
+    val lane = lanes(laneOf(key))
+    if (lane.queue.size >= maxQueued) {
+      lane.rejected.incrementAndGet()
+      false
+    } else {
+      lane.submit(job)
+      true
+    }
+  }
+
+  /** The figures of each lane, for metrics (see [[DatabaseStats]]). */
+  def stats: IndexedSeq[LaneStats] = lanes.toIndexedSeq.map(_.stats)
+
   /** Stops the lanes: the batch being written completes, queued jobs fail. Waits for the lanes to stop, see
     * [[PluginThreads.awaitStopped]].
     */
@@ -106,11 +127,36 @@ final class WriterLanes private[db] (
 
     @volatile private var running = true
     private val batch = new ArrayBuffer[LaneJob](64)
+
+    // The lane's figures. Only the lane thread writes the volatile ones, once per batch: read from any thread by stats
+    @volatile private var inFlightJobs = 0
+    @volatile private var batches = 0L
+    @volatile private var failedBatches = 0L
+    @volatile private var jobs = 0L
+    @volatile private var weightWritten = 0L
+    @volatile private var busyNanos = 0L
+    @volatile private var queueWaitNanos = 0L
+    val rejected = new AtomicLong()
+
+    def stats: LaneStats =
+      new LaneStats(
+        index,
+        queue.size,
+        inFlightJobs,
+        batches,
+        failedBatches,
+        jobs,
+        weightWritten,
+        busyNanos,
+        queueWaitNanos,
+        rejected.get()
+      )
     private val pinned = new PinnedConnection(dataSource, pinning, thread.getName)
 
     def submit(job: LaneJob): Unit =
       if (!running) job.fail(stopped())
       else {
+        job.queuedAt = System.nanoTime()
         queue.offer(job)
         // close() may have run between the check and the offer: its job would never be taken
         if (!running) failQueued()
@@ -162,10 +208,19 @@ final class WriterLanes private[db] (
           next = null
         }
       }
+      val start = System.nanoTime()
+      var waited = 0L
+      var i = 0
+      while (i < batch.length) {
+        waited += start - batch(i).queuedAt
+        i += 1
+      }
+      inFlightJobs = batch.length
+      var failed = false
       try {
         writer.writeJobs(pinned.get(), batch)
         val now = System.nanoTime()
-        var i = 0
+        i = 0
         while (i < batch.length) {
           batch(i).succeed()
           i += 1
@@ -174,6 +229,7 @@ final class WriterLanes private[db] (
         pinned.afterUse(now)
       } catch {
         case t: Throwable =>
+          failed = true
           // Fatal errors included: a job left uncompleted would leave its persistent actor waiting forever
           batch.foreach(_.fail(t))
           if (pinned.isPinned) {
@@ -186,7 +242,16 @@ final class WriterLanes private[db] (
             } else pinned.afterUse(System.nanoTime())
           }
           if (!NonFatal(t)) log.error(s"${thread.getName} failed a batch with a fatal error", t)
-      } finally batch.clear()
+      } finally {
+        busyNanos += System.nanoTime() - start
+        queueWaitNanos += waited
+        jobs += batch.length
+        weightWritten += weight
+        if (failed) failedBatches += 1
+        batches += 1
+        inFlightJobs = 0
+        batch.clear()
+      }
     }
 
     private def inAutoCommit(connection: java.sql.Connection): Boolean =

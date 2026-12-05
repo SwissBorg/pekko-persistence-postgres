@@ -170,6 +170,7 @@ class ReaderPoolSpec extends SimpleSpec {
       Thread.sleep(50)
       val queued = (1 to 2).map(_ => readers.run(backendPid))
       readers.run(backendPid).failed.futureValue shouldBe a[RejectedExecutionException]
+      readers.stats.rejectedTasks shouldBe 1L
       blocker.futureValue
       queued.foreach(_.futureValue)
     }
@@ -186,6 +187,24 @@ class ReaderPoolSpec extends SimpleSpec {
       readers.run[Int](_ => throw new IllegalArgumentException("not a database error")).failed.futureValue
       eventually(dataSource.closed.get shouldBe 4)
       dataSource.borrowed.get shouldBe 4
+    }
+  }
+
+  it should "count the reads run and failed, the time busy and the time reads waited" in {
+    withReaders(simple(), maxThreads = 1) { readers =>
+      val before = readers.stats
+      (before.maxThreads, before.startedThreads, before.tasks, before.busyNanos) shouldBe (1, 0, 0L, 0L)
+      val first = readers.run(sleepAndGetBackend(0.3))
+      // queued behind the first read, on the only reader
+      val failing = readers.run[Int](_ => throw new SQLException("failed"))
+      first.futureValue
+      failing.failed.futureValue.getMessage shouldBe "failed"
+      eventually(readers.stats.tasks shouldBe 2L)
+      val stats = readers.stats
+      (stats.startedThreads, stats.queuedTasks, stats.failedTasks, stats.rejectedTasks) shouldBe (1, 0, 1L, 0L)
+      stats.busyNanos should be >= 300.millis.toNanos
+      stats.queueWaitNanos should be >= 150.millis.toNanos
+      eventually(readers.stats.idleThreads shouldBe 1)
     }
   }
 }
