@@ -63,7 +63,9 @@ snapshot store started first), the readers above the new limit stop as soon as t
 - Readers start on demand. With pinned connections, a database only pins as many connections as it had concurrent
   reads.
 - A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each, after the highest sequence
-  number, which Pekko reads first.
+  number, which Pekko reads first. In the partitioned layout with journal metadata, a replay that does not find the
+  journal metadata row its highest sequence number read looked up reads it first, and the highest sequence number of
+  a persistence id without a row takes two statements.
 - A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
   recovery, say), it runs on that same reader, on the same connection, with no extra hand-off.
 - A reader replaces its connection on the same failures as a lane (class 08 or 57, no SQL state, a fatal error, a

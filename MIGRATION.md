@@ -199,8 +199,25 @@ What to check:
   the nested one) and fails that write. The plain layout does not write DDL and quotes every identifier.
 - Tags: a tag used for the first time is resolved with one `INSERT ... ON CONFLICT` statement (PostgreSQL 9.5 or
   later).
-- Journal metadata (`use-journal-metadata`): the highest sequence number and the bounded replay of the partitioned
-  layout each take one statement where 0.9.x ran two lookups.
+- Journal metadata (`use-journal-metadata`): the highest sequence number of the flat layouts takes one statement
+  where 0.9.x ran two lookups. The partitioned layout reads it from the journal metadata row alone, and from the
+  journal only for a persistence id without a row, as 0.9.x did: one statement that does both would lock every
+  partition of the journal (see below).
+- Replays of the partitioned layout with journal metadata bound `ordering` from below with the persistence id's
+  `min_ordering`, as a parameter, as 0.9.x did with the `min_ordering` it looked up first. It comes from the
+  persistence id's journal metadata row, which the highest sequence number read of the recovery looked up just before
+  (or, when the replay does not find it, a lookup in its first batch): a replay no longer looks it up separately.
+  Postgres plans the statement with the bound and leaves the partitions below it out of the plan, so that it opens and
+  locks only those it reads. A bound that the statement computes itself, in a subquery, only lets Postgres skip
+  partitions as it runs the statement, after it opened and locked every partition and index; past 16 locks a backend
+  takes them in the shared lock table, where concurrent replays and reads wait on each other
+  (`LWLock:LockManager`). The replay statement and the journal metadata lookup are sent unnamed (pgjdbc's
+  `prepareThreshold` 0 for them alone), so that Postgres plans each execution with its values rather than switching to
+  a generic plan, which holds every partition; a `plan_cache_mode = force_generic_plan` would still force one.
+- The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
+  `PartitionedReadJournalDao` and `use-journal-metadata`) still look `min_ordering` up once per query and pass it as a
+  parameter, and their statement bounded by it is now sent unnamed too: 0.9.x left the driver to prepare it on the
+  server after 5 executions on a connection, and Postgres could then plan it generically and lock every partition.
 - Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
   0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
   below it. Criteria without a lower bound behave and run as before: recovery (`SnapshotSelectionCriteria.Latest`)
@@ -227,8 +244,10 @@ delete, the snapshot deletes), the plugin qualifies them the same way, with the 
 
 Some change by design, to save round trips, and start new series:
 
-- a replay reads 3 columns instead of 7 (with or without the `min_ordering` bound of the partitioned layout, which is
-  now a subquery of the replay), and the highest sequence number with journal metadata is one `coalesce` statement;
+- a replay reads 3 columns instead of 7 (with or without the `min_ordering` bound of the partitioned layout), and the
+  highest sequence number of the flat layouts with journal metadata is one `coalesce` statement;
+- with journal metadata, the partitioned layout's highest sequence number reads the journal metadata row (a series of
+  its own, with the replays that look it up), then `max(sequence_number)` only without a row;
 - the partitioned layout's INSERT takes `nextval` itself and returns the orderings; its first write reads
   `pg_sequence_last_value`;
 - the hard delete is one text of two statements, and a new tag is resolved with one find-or-insert statement;

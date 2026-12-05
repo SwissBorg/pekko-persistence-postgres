@@ -29,7 +29,7 @@ class PartitionedReadJournalDao(
   // This behaviour override is only applied here, because it is only useful on the PartitionedJournal strategy.
   // If journal_metadata knows the min ordering of a persistenceId, the queries of its events use it to help the query
   // planner to avoid scanning unnecessary partitions; otherwise they fall back to the standard behaviour.
-  override protected def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] =
+  override protected[dao] def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] =
     if (!readJournalConfig.useJournalMetadata) None
     else
       Jdbc.option(connection, metadataQueries.minAndMaxOrderingForPersistenceId)(_.setString(1, persistenceId))(

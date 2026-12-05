@@ -17,8 +17,9 @@ import scala.util.control.NonFatal
   * The texts are built once. Each statement runs synchronously, in one round trip, on the connection it is given (a
   * reader's), with no effect runtime and no transaction around a single statement: the parameters are set on the
   * prepared statement and the columns read from the result set by plain JDBC calls, with nothing allocated per row but
-  * what the row hands on. Where 0.9.x took several round trips (the journal metadata lookup and its fallback, the hard
-  * delete's transaction), one statement or one multi-statement text does the same work in one.
+  * what the row hands on. Where 0.9.x took several round trips (the journal metadata lookup and its fallback, except in
+  * the partitioned layout, the hard delete's transaction), one statement or one multi-statement text does the same work
+  * in one.
   *
   * @param useJournalMetadata
   *   whether the highest sequence number comes from the journal metadata table first (`use-journal-metadata`)
@@ -70,6 +71,14 @@ final class JournalStatements(
     sql"select coalesce((select ${quote(metadataColumns.maxSequenceNumber)} from $metadata " ++
       sql"where ${quote(metadataColumns.persistenceId)} = ? limit 1), ($highestSequenceNrSql))"
 
+  /** `persistence_id`: the persistence id's row in the journal metadata table: its highest sequence number, and the
+    * lowest and highest `ordering` of its events (`min_ordering` may be lower, -1 when its first event was not 1).
+    */
+  val journalMetadataSql: Sql =
+    sql"select ${quote(metadataColumns.maxSequenceNumber)}, ${quote(metadataColumns.minOrdering)}, " ++
+      sql"${quote(metadataColumns.maxOrdering)} from $metadata " ++
+      sql"where ${quote(metadataColumns.persistenceId)} = ? limit 1"
+
   /** `persistence_id, from sequence number, to sequence number, limit`: the events of a persistence id that are not
     * deleted, from a sequence number to another (both included), in sequence number order, at most a number of them.
     */
@@ -80,8 +89,10 @@ final class JournalStatements(
   /** `persistence_id, from sequence number, to sequence number, persistence_id, lowest ordering otherwise, limit`:
     * [[messagesSql]] with `ordering` bounded from below by the persistence id's `min_ordering` in the journal metadata
     * table, when it has a row for it (by the fifth parameter otherwise, `Long.MinValue`): one statement, where the 0.9
-    * versions looked the bound up first. The subquery's value is known when the plan starts, early enough for Postgres
-    * to skip the partitions below it.
+    * versions looked the bound up first and passed it as a parameter. Postgres only knows the subquery's value when it
+    * runs the statement: it then skips the partitions below it, but planning opened and locked every partition and
+    * index of the journal first. Only [[foreachMessage]] reads it; replays bind the bound
+    * ([[replayedMessagesFromOrderingSql]]).
     */
   val messagesMinOrderingBoundedSql: Sql =
     sql"select $selectedColumns from $journal where $persistenceId = ? and $deleted = false " ++
@@ -100,12 +111,16 @@ final class JournalStatements(
     sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
       sql"and $sequenceNumber >= ? and $sequenceNumber <= ? order by $sequenceNumber limit ?"
 
-  /** [[replayedMessagesSql]] with `ordering` bounded as in [[messagesMinOrderingBoundedSql]]. */
-  val replayedMessagesMinOrderingBoundedSql: Sql =
+  /** `persistence_id, from sequence number, to sequence number, lowest ordering, limit`: [[replayedMessagesSql]] with
+    * `ordering` bounded from below by a parameter: a replay's bound from the journal metadata row it read, the
+    * persistence id's `min_ordering`. Unlike the subquery of [[messagesMinOrderingBoundedSql]], a parameter is known
+    * when Postgres plans a custom plan, so that the plan leaves out the partitions below it and the statement opens and
+    * locks only the others (see [[BaseByteArrayJournalDao]]).
+    */
+  val replayedMessagesFromOrderingSql: Sql =
     sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
-      sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and ${quote(columns.ordering)} >= coalesce((select " ++
-      sql"${quote(metadataColumns.minOrdering)} from $metadata where ${quote(metadataColumns.persistenceId)} = ? " ++
-      sql"limit 1), ?) order by $sequenceNumber limit ?"
+      sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and ${quote(columns.ordering)} >= ? " ++
+      sql"order by $sequenceNumber limit ?"
 
   /** `persistence_id, to sequence number`: marks the events of a persistence id up to a sequence number as deleted
     * (logical deletion).
@@ -131,35 +146,62 @@ final class JournalStatements(
     sql"update $journal set ${quote(columns.message)} = ?, ${quote(columns.metadata)} = ? " ++
       sql"where ${inJournal(columns.persistenceId)} = ? and ${inJournal(columns.sequenceNumber)} = ?"
 
-  private val highestSql = if (useJournalMetadata) highestSequenceNrFromMetadataSql else highestSequenceNrSql
+  // The partitioned layout reads the journal metadata row on its own (see highestSequenceNr)
+  private val highestSql =
+    if (useJournalMetadata && !minOrderingFromMetadata) highestSequenceNrFromMetadataSql else highestSequenceNrSql
   private val foreachMessageSql = if (minOrderingFromMetadata) messagesMinOrderingBoundedSql else messagesSql
-  private val replayedSql =
-    if (minOrderingFromMetadata) replayedMessagesMinOrderingBoundedSql else replayedMessagesSql
 
   /** The highest sequence number of a persistence id, 0 without events: from the journal metadata table first with
     * `use-journal-metadata`.
+    *
+    * The partitioned layout reads the journal metadata row with a statement of its own ([[journalMetadata]]), then
+    * reads the journal only for a persistence id without one: two round trips then, where
+    * [[highestSequenceNrFromMetadataSql]] takes one. But Postgres plans the journal subquery of that statement even
+    * when the row answers, and planning it opens and locks every partition of the journal and their indexes, on every
+    * recovery. A backend holding more than 16 locks takes the others in the shared lock table, where they contend
+    * (`LWLock:LockManager` waits).
     */
-  def highestSequenceNr(connection: Connection, persistenceId: String): Long = {
-    val ps = Jdbc.prepare(connection, highestSql)
+  def highestSequenceNr(connection: Connection, persistenceId: String): Long =
+    if (useJournalMetadata && minOrderingFromMetadata)
+      journalMetadata(connection, persistenceId) match {
+        case Some(row) => row.maxSequenceNr
+        case None      => journalHighestSequenceNr(connection, persistenceId)
+      }
+    else {
+      val ps = Jdbc.prepare(connection, highestSql)
+      try {
+        ps.setString(1, persistenceId)
+        if (useJournalMetadata) ps.setString(2, persistenceId)
+        readHighest(ps.executeQuery())
+      } finally ps.close()
+    }
+
+  /** The highest sequence number of a persistence id from the journal alone ([[highestSequenceNrSql]]), 0 without
+    * events.
+    */
+  def journalHighestSequenceNr(connection: Connection, persistenceId: String): Long = {
+    val ps = Jdbc.prepare(connection, highestSequenceNrSql)
     try {
-      setHighestParameters(ps, persistenceId)
+      ps.setString(1, persistenceId)
       readHighest(ps.executeQuery())
     } finally ps.close()
-  }
-
-  // Sets the parameters of the highest sequence number statement; returns the index of the next parameter
-  private def setHighestParameters(ps: PreparedStatement, persistenceId: String): Int = {
-    ps.setString(1, persistenceId)
-    if (useJournalMetadata) {
-      ps.setString(2, persistenceId)
-      3
-    } else 2
   }
 
   // A NULL max (no events) reads as 0, which getLong returns for a SQL NULL
   private def readHighest(rs: ResultSet): Long =
     try if (rs.next()) rs.getLong(1) else 0L
     finally rs.close()
+
+  /** The persistence id's row in the journal metadata table ([[journalMetadataSql]]), if it has one. */
+  def journalMetadata(connection: Connection, persistenceId: String): Option[JournalMetadata] = {
+    val ps = prepareCustomPlanned(connection, journalMetadataSql)
+    try {
+      ps.setString(1, persistenceId)
+      val rs = ps.executeQuery()
+      try if (rs.next()) Some(JournalMetadata(rs.getLong(1), rs.getLong(2), rs.getLong(3))) else None
+      finally rs.close()
+    } finally ps.close()
+  }
 
   /** Reads the events of a persistence id that are not deleted, from `fromSequenceNr` to `toSequenceNr` (both
     * included), in sequence number order, at most `limit` of them, and hands each row to `f` as it is read.
@@ -188,7 +230,29 @@ final class JournalStatements(
       toSequenceNr: Long,
       limit: Long
   )(f: (Long, Array[Byte], String) => Unit): Int =
-    foreachRow(connection, replayedSql, persistenceId, fromSequenceNr, toSequenceNr, limit)(replayedRow(f))
+    foreachRow(connection, replayedMessagesSql, persistenceId, fromSequenceNr, toSequenceNr, limit)(replayedRow(f))
+
+  /** As [[foreachReplayed]], with `ordering` bounded from below by `lowestOrdering`
+    * ([[replayedMessagesFromOrderingSql]]).
+    */
+  def foreachReplayedFromOrdering(
+      connection: Connection,
+      persistenceId: String,
+      fromSequenceNr: Long,
+      toSequenceNr: Long,
+      limit: Long,
+      lowestOrdering: Long
+  )(f: (Long, Array[Byte], String) => Unit): Int = {
+    val ps = prepareCustomPlanned(connection, replayedMessagesFromOrderingSql)
+    try {
+      ps.setString(1, persistenceId)
+      ps.setLong(2, fromSequenceNr)
+      ps.setLong(3, toSequenceNr)
+      ps.setLong(4, lowestOrdering)
+      ps.setLong(5, limit)
+      readRows(ps.executeQuery())(replayedRow(f))
+    } finally ps.close()
+  }
 
   // Reads a row of the replayed messages statements and hands its columns to f
   private def replayedRow(f: (Long, Array[Byte], String) => Unit): ResultSet => Unit =
@@ -275,7 +339,25 @@ final class JournalStatements(
   }
 }
 
-private[dao] object JournalStatements {
+private[postgres] object JournalStatements {
+
+  /** A persistence id's row in the journal metadata table. */
+  final case class JournalMetadata(maxSequenceNr: Long, minOrdering: Long, maxOrdering: Long)
+
+  /** Prepares a statement that the driver sends unnamed, so that Postgres plans it on every execution with the values
+    * of its parameters (a custom plan). Once the driver prepares a statement on the server (after its
+    * `prepareThreshold` executions, 5 by default), Postgres may switch to a generic plan, planned without the values:
+    * for a statement whose parameters bound `ordering`, the partition key, a generic plan holds every partition and
+    * Postgres opens and locks them all on every execution before leaving out those outside the bounds. Parsing the
+    * statement on every execution costs little next to planning it, which a custom plan does anyway. Postgres still
+    * uses a generic plan when `plan_cache_mode` forces it.
+    */
+  def prepareCustomPlanned(connection: Connection, sql: Sql): PreparedStatement = {
+    val ps = Jdbc.prepare(connection, sql)
+    try ps.unwrap(classOf[PGStatement]).setPrepareThreshold(0)
+    catch { case NonFatal(_) => () }
+    ps
+  }
 
   /** The driver's own result set under the proxies of the pool and of a JDBC wrapper, to read the rows of a result the
     * driver has fetched whole (no fetch size, auto-commit): reading them involves no round trip, so nothing the proxies

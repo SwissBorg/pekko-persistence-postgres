@@ -49,6 +49,9 @@ trait BaseByteArrayJournalDao
     */
   protected def minOrderingFromMetadata: Boolean = false
 
+  // The journal metadata rows of the recoveries between their highest sequence number read and their replay
+  private lazy val replayMetadata = new ReplayMetadataCache(ReplayMetadataCache.DefaultSlotCount)
+
   /** The journal's statements other than its INSERT. */
   lazy val statements: JournalStatements = new JournalStatements(
     journalConfig.journalTableConfiguration,
@@ -171,8 +174,21 @@ trait BaseByteArrayJournalDao
       }(ExecutionContext.parasitic)
   }
 
+  /** With [[minOrderingFromMetadata]], the journal metadata row read for the highest sequence number is kept for the
+    * replay that follows it in a recovery (see [[Replay]]).
+    */
   override def highestSequenceNr(persistenceId: String, fromSequenceNr: Long): Future[Long] =
-    database.readers.run(connection => statements.highestSequenceNr(connection, persistenceId))
+    database.readers.run { connection =>
+      if (!minOrderingFromMetadata) statements.highestSequenceNr(connection, persistenceId)
+      else {
+        val metadata = statements.journalMetadata(connection, persistenceId)
+        replayMetadata.put(persistenceId, metadata)
+        metadata match {
+          case Some(row) => row.maxSequenceNr
+          case None      => statements.journalHighestSequenceNr(connection, persistenceId)
+        }
+      }
+    }
 
   /** Deserializes an event read by a replay (see [[JournalStatements.replayedMessagesSql]]): the default reads it as
     * the journal's own serializer writes it.
@@ -206,6 +222,14 @@ trait BaseByteArrayJournalDao
   /** A replay: batches of at most `replayBatchSize` events, each read by one task on a reader thread, which
     * deserializes the events and calls the callback as it reads them. The next batch is queued when one completes (the
     * reader that ran it usually runs the next), so that a long replay leaves room to the reads queued meanwhile.
+    *
+    * With [[minOrderingFromMetadata]], the batches bound `ordering` from below with the persistence id's `min_ordering`
+    * from its journal metadata row, as a parameter, as 0.9.x did with the `min_ordering` it looked up first: Postgres
+    * then leaves the partitions below it out of the plan and opens and locks only the others. Computed in the
+    * statement, in a subquery, the bound would only let Postgres skip them as it runs the statement, after opening and
+    * locking every partition and index (see [[JournalStatements.prepareCustomPlanned]]). The row is the one the
+    * recovery's highest sequence number read looked up just before, when [[ReplayMetadataCache]] still holds it, or
+    * else the first batch looks it up. Without a row, the bound is `Long.MinValue`.
     */
   final private class Replay(
       persistenceId: String,
@@ -219,7 +243,9 @@ trait BaseByteArrayJournalDao
     // next one publishes them to the reader that takes it
     private var from = fromSequenceNr
     private var remaining = max
-    private var last = 0L
+    // The persistence id's journal metadata row, which bounds `min_ordering`: for the first batch
+    private var metadataRead = !minOrderingFromMetadata
+    private var lowestOrdering = Long.MinValue
 
     def start(): Future[Unit] = {
       readNextBatch()
@@ -242,17 +268,29 @@ trait BaseByteArrayJournalDao
     // Reads one batch; true when there may be more to read
     override def apply(connection: Connection): Boolean = {
       val limit = math.min(replayBatchSize.toLong, remaining)
-      val count = statements.foreachReplayed(connection, persistenceId, from, toSequenceNr, limit) {
-        (sequenceNr, message, metadata) =>
-          deserializeReplayed(persistenceId, sequenceNr, message, metadata) match {
-            case Success(repr) => callback(repr)
-            case Failure(e)    => throw e
-          }
-          last = sequenceNr
+      if (!metadataRead) {
+        val metadata =
+          replayMetadata.take(persistenceId).getOrElse(statements.journalMetadata(connection, persistenceId))
+        lowestOrdering = metadata.fold(Long.MinValue)(_.minOrdering)
+        metadataRead = true
       }
+      val count =
+        if (!minOrderingFromMetadata)
+          statements.foreachReplayed(connection, persistenceId, from, toSequenceNr, limit)(deliver)
+        else
+          statements.foreachReplayedFromOrdering(connection, persistenceId, from, toSequenceNr, limit, lowestOrdering)(
+            deliver
+          )
       remaining -= count
-      from = last + 1
-      count == limit && remaining > 0L && last < toSequenceNr
+      count == limit && remaining > 0L && from <= toSequenceNr
+    }
+
+    private def deliver(sequenceNr: Long, message: Array[Byte], metadata: String): Unit = {
+      deserializeReplayed(persistenceId, sequenceNr, message, metadata) match {
+        case Success(repr) => callback(repr)
+        case Failure(e)    => throw e
+      }
+      from = sequenceNr + 1
     }
   }
 

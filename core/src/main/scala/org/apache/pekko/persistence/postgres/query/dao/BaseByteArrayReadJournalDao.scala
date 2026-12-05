@@ -10,7 +10,7 @@ import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.Scheduler
 import org.apache.pekko.persistence.PersistentRepr
 import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
-import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, ReaderPool, RowCodecs}
+import org.apache.pekko.persistence.postgres.db.{Jdbc, PostgresDatabase, ReaderPool, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.journal.dao.{FlowControl, JournalStatements}
 import org.apache.pekko.persistence.postgres.serialization.FlowPersistentReprSerializer
 import org.apache.pekko.persistence.postgres.tag.TagIdResolver
@@ -167,21 +167,53 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   ): Future[(Seq[Try[(PersistentRepr, Long)]], Option[Long])] =
     readers.run { connection =>
       val knownMinOrdering = minOrdering.orElse(lookupMinOrdering(connection, persistenceId))
-      val rows = knownMinOrdering match {
-        case None =>
-          Jdbc.query(connection, queries.messagesQuery) { ps =>
-            setMessagesParameters(ps, persistenceId, fromSequenceNr, toSequenceNr)
-            ps.setLong(4, max)
-          }(RowCodecs.readJournalRow)
-        case Some(lowest) =>
-          Jdbc.query(connection, queries.messagesMinOrderingBoundedQuery) { ps =>
-            setMessagesParameters(ps, persistenceId, fromSequenceNr, toSequenceNr)
-            ps.setLong(4, lowest)
-            ps.setLong(5, max)
-          }(RowCodecs.readJournalRow)
-      }
-      (deserialize(rows), knownMinOrdering)
+      (
+        deserialize(readMessages(connection, persistenceId, fromSequenceNr, toSequenceNr, max, knownMinOrdering)),
+        knownMinOrdering
+      )
     }
+
+  // The events of a persistence id, bounded by its lowest ordering when it is known
+  private[dao] def readMessages(
+      connection: Connection,
+      persistenceId: String,
+      fromSequenceNr: Long,
+      toSequenceNr: Long,
+      max: Long,
+      minOrdering: Option[Long]
+  ): Vector[JournalRow] =
+    minOrdering match {
+      case None =>
+        Jdbc.query(connection, queries.messagesQuery) { ps =>
+          setMessagesParameters(ps, persistenceId, fromSequenceNr, toSequenceNr)
+          ps.setLong(4, max)
+        }(RowCodecs.readJournalRow)
+      case Some(lowest) =>
+        customPlannedQuery(connection, queries.messagesMinOrderingBoundedQuery) { ps =>
+          setMessagesParameters(ps, persistenceId, fromSequenceNr, toSequenceNr)
+          ps.setLong(4, lowest)
+          ps.setLong(5, max)
+        }
+    }
+
+  /** The journal rows of a statement whose parameters bound `ordering`, sent unnamed so that Postgres plans it with
+    * their values on every execution: a generic plan would open and lock every partition (see
+    * [[JournalStatements.prepareCustomPlanned]]).
+    */
+  protected def customPlannedQuery(connection: Connection, sql: Sql)(
+      setParameters: PreparedStatement => Unit
+  ): Vector[JournalRow] = {
+    val ps = JournalStatements.prepareCustomPlanned(connection, sql)
+    try {
+      setParameters(ps)
+      val rs = ps.executeQuery()
+      try {
+        val rows = Vector.newBuilder[JournalRow]
+        while (rs.next()) rows += RowCodecs.readJournalRow(rs)
+        rows.result()
+      } finally rs.close()
+    } finally ps.close()
+  }
 
   // The persistence id and sequence number range, the first parameters of the queries of the events of a persistence id
   private def setMessagesParameters(
@@ -200,7 +232,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     * before a query of events, until it returns a value, which the later batches of the same query reuse (it never
     * grows). None by default.
     */
-  protected def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] = None
+  protected[dao] def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] = None
 
   override def journalSequence(offset: Long, limit: Long): Source[Long, NotUsed] =
     Source.lazyFuture(() => readOrderings(offset, limit)).mapConcat(identity)

@@ -66,7 +66,7 @@ class PartitionedReadJournalDaoTest
         )
       )(system.dispatcher, SystemMaterializer(system).materializer) {
     val lookups = new AtomicInteger()
-    override protected def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] = {
+    override protected[dao] def lookupMinOrdering(connection: Connection, persistenceId: String): Option[Long] = {
       lookups.incrementAndGet()
       super.lookupMinOrdering(connection, persistenceId)
     }

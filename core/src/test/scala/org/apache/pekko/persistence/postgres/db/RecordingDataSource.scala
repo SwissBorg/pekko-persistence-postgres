@@ -17,13 +17,20 @@ class RecordingDataSource(underlying: DataSource) extends DataSource {
 
   val borrowed = new AtomicInteger()
   private val calls = new ConcurrentLinkedQueue[String]()
+  private val prepared = new ConcurrentLinkedQueue[String]()
 
   /** The recorded calls, oldest first: `prepareStatement`, `createStatement`, `prepareCall`, `commit`, `rollback`,
     * `setAutoCommit(false)`, `setAutoCommit(true)`.
     */
   def recorded: List[String] = calls.asScala.toList
 
-  def clear(): Unit = calls.clear()
+  /** The texts of the statements prepared, oldest first. */
+  def preparedSql: List[String] = prepared.asScala.toList
+
+  def clear(): Unit = {
+    calls.clear()
+    prepared.clear()
+  }
 
   override def getConnection: Connection = {
     borrowed.incrementAndGet()
@@ -44,6 +51,7 @@ class RecordingDataSource(underlying: DataSource) extends DataSource {
             val name = method.getName
             if (name == "setAutoCommit") calls.add(s"setAutoCommit(${args(0)})")
             else if (Recorded.contains(name)) calls.add(name)
+            if (name == "prepareStatement") prepared.add(args(0).toString)
             val actualArgs: Array[AnyRef] = if (args eq null) Array.empty[AnyRef] else args
             try method.invoke(connection, actualArgs*)
             catch { case e: InvocationTargetException => throw e.getCause }
