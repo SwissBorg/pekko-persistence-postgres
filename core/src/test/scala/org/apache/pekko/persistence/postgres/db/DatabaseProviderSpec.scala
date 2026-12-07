@@ -5,7 +5,11 @@ import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.{AtomicWrite, Persistence, PersistentRepr}
 import org.apache.pekko.persistence.JournalProtocol.*
 import org.apache.pekko.persistence.postgres.SimpleSpec
+import org.apache.pekko.persistence.postgres.query.{javadsl, scaladsl}
 import org.apache.pekko.persistence.postgres.util.ClasspathResources
+import org.apache.pekko.persistence.query.PersistenceQuery
+import org.apache.pekko.stream.Materializer
+import org.apache.pekko.stream.scaladsl.Sink
 import org.apache.pekko.testkit.TestProbe
 
 import java.util.concurrent.atomic.AtomicInteger
@@ -14,6 +18,7 @@ import scala.concurrent.duration.*
 object DatabaseProviderSpec {
   val created = new AtomicInteger()
   val closed = new AtomicInteger()
+  val readJournalDatabases = new AtomicInteger()
 
   /** The data sources the test JNDI context binds. */
   @volatile var jndiBindings: Map[String, AnyRef] = Map.empty
@@ -31,6 +36,7 @@ object DatabaseProviderSpec {
   class TestDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
     override def database(config: com.typesafe.config.Config): PostgresDatabase = {
       created.incrementAndGet()
+      if (config.hasPath("write-plugin")) readJournalDatabases.incrementAndGet()
       PostgresDatabase(TestDataSources.simple(), config, allowShutdown = true, () => closed.incrementAndGet(): Unit)
     }
   }
@@ -201,6 +207,28 @@ class DatabaseProviderSpec extends SimpleSpec with ClasspathResources {
       created.get shouldBe 1
     }
     closed.get shouldBe 1
+  }
+
+  it should "supply one database to a read journal, for its Scala and Java APIs" in {
+    // Pekko builds both APIs of a read journal plugin together: the Java one must wrap the Scala one rather than open a
+    // second database, which a provider naming its pool after the plugin cannot create twice
+    TestDataSources.executeSql(fromClasspathAsString("schema/postgres/plain-schema.sql"))
+    readJournalDatabases.set(0)
+    withSystem(
+      "plain-application.conf",
+      Map("pekko-persistence-postgres.database-provider-fqcn" -> classOf[TestDatabaseProvider].getName)
+    ) { system =>
+      val scalaApi = PersistenceQuery(system).readJournalFor[scaladsl.PostgresReadJournal](
+        scaladsl.PostgresReadJournal.Identifier
+      )
+      val javaApi = PersistenceQuery(system).getReadJournalFor(
+        classOf[javadsl.PostgresReadJournal],
+        scaladsl.PostgresReadJournal.Identifier
+      )
+      scalaApi.currentPersistenceIds().runWith(Sink.seq)(Materializer(system)).futureValue shouldBe empty
+      javaApi should not be null
+      readJournalDatabases.get shouldBe 1
+    }
   }
 
   "The default provider" should "give the plugins that name the same JNDI data source one database" in {
