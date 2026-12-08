@@ -4,8 +4,8 @@ import org.apache.pekko.persistence.postgres.SimpleSpec
 import org.scalatest.time.{Millis, Seconds, Span}
 
 import java.sql.{Connection, SQLException}
-import java.util.concurrent.RejectedExecutionException
-import scala.concurrent.Future
+import java.util.concurrent.{CountDownLatch, RejectedExecutionException}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 
 class ReaderPoolSpec extends SimpleSpec {
@@ -62,6 +62,27 @@ class ReaderPoolSpec extends SimpleSpec {
         val (first, second) = chained.futureValue
         second shouldBe first
       }
+      readers.startedThreads shouldBe 1
+    }
+  }
+
+  it should "run a read submitted by another thread as a read completes on that reader, without starting another" in {
+    withReaders(simple(), maxThreads = 4) { readers =>
+      val release = new CountDownLatch(1)
+      val first = readers.run { c =>
+        release.await()
+        backendPid(c)
+      }
+      val next = Promise[Future[Int]]()
+      // Runs on the reader thread as it completes the first read, before it polls for the next one: the next read is
+      // submitted by another thread then, as by a caller woken by that completion
+      first.onComplete { _ =>
+        val submitter = new Thread(() => { next.success(readers.run(backendPid)); () })
+        submitter.start()
+        submitter.join()
+      }(ExecutionContext.parasitic)
+      release.countDown()
+      next.future.futureValue.futureValue shouldBe first.futureValue
       readers.startedThreads shouldBe 1
     }
   }

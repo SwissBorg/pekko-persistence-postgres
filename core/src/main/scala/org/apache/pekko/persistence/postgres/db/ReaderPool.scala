@@ -18,11 +18,13 @@ import scala.util.control.NonFatal
   * borrow, one round trip, for every connection idle for more than 500 ms; a pinned connection is kept valid by its
   * thread's keepalive, off the critical path. Back to back the two are equal.
   *
-  * Threads start on demand, when a task is queued and no reader is idle, up to the limit; a started reader keeps its
-  * connection. A task runs on one reader thread from start to end with the connection in auto-commit mode; it may open
-  * a transaction (a cursor with a fetch size, for a large scan) but must end it. After a task fails on a connection
-  * failure ([[DbErrors.mustReplaceConnection]]), or leaves a transaction open, its connection is discarded and the next
-  * task gets a fresh one; a statement that failed on its own leaves the connection to the next task.
+  * Threads start on demand, when a task is queued and no reader is idle, up to the limit; a reader counts as idle from
+  * just before it completes a task, so that a read submitted on that completion waits for it rather than starting
+  * another reader. A started reader keeps its connection. A task runs on one reader thread from start to end with the
+  * connection in auto-commit mode; it may open a transaction (a cursor with a fetch size, for a large scan) but must
+  * end it. After a task fails on a connection failure ([[DbErrors.mustReplaceConnection]]), or leaves a transaction
+  * open, its connection is discarded and the next task gets a fresh one; a statement that failed on its own leaves the
+  * connection to the next task.
   *
   * When the limit is lowered ([[limitTo]]: the database started its writer lanes, which take connections of the same
   * pool), the readers above it stop as soon as they are idle and give their connections back.
@@ -166,6 +168,9 @@ final class ReaderPool private[db] (
 
   final private class Reader(index: Int) extends Runnable {
     private val pinned = new PinnedConnection(dataSource, pinning, s"$name-reader-$index")
+    // Whether the reader already counts as idle, from just before it completed its last task (see countIdle). Only the
+    // reader's thread uses it, as its pinned connection
+    private var countedIdle = false
 
     override def run(): Unit = {
       CurrentPool.set(ReaderPool.this)
@@ -174,7 +179,7 @@ final class ReaderPool private[db] (
         while (running && !retired) {
           // Nothing may end the thread while the pool runs: it counts as started, and the tasks would wait for it
           try {
-            idle.incrementAndGet()
+            if (countedIdle) countedIdle = false else idle.incrementAndGet()
             val task =
               try queue.poll(pinned.nanosUntilMaintenance(System.nanoTime()), TimeUnit.NANOSECONDS)
               catch { case _: InterruptedException => null }
@@ -196,6 +201,7 @@ final class ReaderPool private[db] (
           }
         }
       } finally {
+        if (countedIdle) idle.decrementAndGet()
         if (running && !retired) started.decrementAndGet()
         threads.remove(Thread.currentThread())
         pinned.release()
@@ -208,6 +214,7 @@ final class ReaderPool private[db] (
         try pinned.get()
         catch {
           case t: Throwable =>
+            countIdle()
             task.promise.tryFailure(t)
             if (!NonFatal(t)) log.error(s"$name-reader-$index failed to borrow a connection with a fatal error", t)
             return false
@@ -242,13 +249,24 @@ final class ReaderPool private[db] (
 
     // Records the use of the connection before the task completes, unless that means rotating a connection pinned for
     // too long (a borrow, which may wait): then true, and the rotation happens once the task completed, delaying the
-    // next task of this reader, never the one that just ran. Otherwise the reader is idle again as soon as it can be.
+    // next task of this reader, never the one that just ran. Otherwise the reader counts as idle before the task
+    // completes, as it is as soon as it can be.
     private def beforeCompletion(reusable: Boolean, now: Long): Boolean =
-      if (!reusable) false
-      else if (pinned.rotationDue(now)) true
+      if (reusable && pinned.rotationDue(now)) true
       else {
-        pinned.afterUse(now)
+        if (reusable) pinned.afterUse(now)
+        countIdle()
         false
+      }
+
+    // Counts the reader as idle before it completes a task, when nothing is left to do but poll the queue again: a read
+    // submitted on that completion, from any thread, finds it idle and waits for it rather than starting another
+    // reader (with a connection of its own) while this one is about to be free. Once per task: a completion that throws
+    // (a fatal error in a callback) runs the failure path after the success path counted it
+    private def countIdle(): Unit =
+      if (!countedIdle) {
+        idle.incrementAndGet()
+        countedIdle = true
       }
 
     private def leftInAutoCommit(connection: Connection): Boolean =
