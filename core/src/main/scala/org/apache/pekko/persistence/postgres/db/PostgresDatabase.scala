@@ -10,7 +10,8 @@ import javax.sql.DataSource
 import scala.util.control.NonFatal
 
 /** A database the plugin runs its statements on: the `DataSource` a [[DatabaseProvider]] supplies, plus the threads the
-  * plugin owns on it, each pinning a connection of the pool while it is healthy:
+  * plugin owns on it, which borrow a connection of the pool for each operation, or with `pin-connections` keep one
+  * while it is healthy:
   *   - [[writerLanes]], the journal's writer lanes;
   *   - [[readers]], the reader threads.
   *
@@ -71,9 +72,9 @@ final class PostgresDatabase private (
   val pinsConnections: Boolean = settings.pinConnections && poolSize.exists(_ >= 2)
 
   /** The number of writer lanes: `writer-lanes`, or by default a quarter of the pool, between 2 and 4 (1 for a pool of
-    * fewer than 4 connections). Each lane pins a connection, and a lane batches every write queued behind the one it is
-    * writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool stays available to the
-    * readers. A single lane would run one INSERT at a time: with 100 actors persisting at once on a pool of 5, two
+    * fewer than 4 connections). Each lane takes a connection, and a lane batches every write queued behind the one it
+    * is writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool stays available to
+    * the readers. A single lane would run one INSERT at a time: with 100 actors persisting at once on a pool of 5, two
     * lanes took about 40% less time than one (journal perf specs, local database). When the lanes pin connections, they
     * leave at least one to the readers.
     */
@@ -126,19 +127,6 @@ final class PostgresDatabase private (
         )
     }
 
-  // Threads that borrow a connection per operation beyond the pool's size wait for one, up to the pool's
-  // connectionTimeout, and then fail. Reported for configured counts only: the defaults are documented as such.
-  if (!pinsConnections && (settings.writerLanes.isDefined || settings.readerThreads.isDefined))
-    poolSize.foreach { size =>
-      val readers = readerThreadCount(withLanes = true)
-      if (writerLaneCount + readers > size)
-        log.warn(
-          s"$this: its $writerLaneCount writer lanes and up to $readers reader threads may borrow more connections " +
-            s"than its pool of $size holds: beyond it, they wait for one up to the pool's connectionTimeout. Lower " +
-            "writer-lanes or reader-threads, or enlarge the pool."
-        )
-    }
-
   // Once per database, so once per plugin unless plugins share it: the legacy keys this configuration still relies on
   settings.legacyFallback.foreach(fallback => log.warn(s"$this: ${fallback.message}"))
 
@@ -168,6 +156,7 @@ final class PostgresDatabase private (
         if (lanes eq null) {
           // The lanes take connections of the pool the readers use: the readers above what the lanes leave stop first
           if (readerPool ne null) readerPool.limitTo(readerThreadCount(withLanes = true))
+          warnIfOversubscribed(withLanes = true)
           val lanePinning = pinning.copy(networkTimeout = settings.writerNetworkTimeout)
           lanes = new WriterLanes(dataSource, lanePinning, writerLaneCount, threadNamePrefix)
         }
@@ -188,11 +177,34 @@ final class PostgresDatabase private (
             if (configured > count)
               log.warn(s"$this: reader-threads = $configured does not fit in its pool of $maxPoolSize: up to $count")
           }
+          warnIfOversubscribed(withLanes = lanes ne null)
           readerPool = new ReaderPool(dataSource, pinning, count, threadNamePrefix, settings.readerQueueSize)
         }
         readerPool
       }
   }
+
+  private val oversubscriptionWarned = new AtomicBoolean(false)
+
+  // Threads that borrow a connection per operation beyond the pool's size wait for one, up to the pool's
+  // connectionTimeout, and then fail (a writer lane's batch included). Checked when the lanes or the readers start, as
+  // only then is it known whether the database runs lanes (a snapshot store's own never does); reported once.
+  private def warnIfOversubscribed(withLanes: Boolean): Unit =
+    if (!pinsConnections)
+      poolSize.foreach { size =>
+        val laneCount = if (withLanes) writerLaneCount else 0
+        val readers = readerThreadCount(withLanes)
+        if (laneCount + readers > size && oversubscriptionWarned.compareAndSet(false, true)) {
+          val threads =
+            if (laneCount > 0) s"its $laneCount writer lanes and up to $readers reader threads"
+            else s"its up to $readers reader threads"
+          log.warn(
+            s"$this: $threads may borrow more connections than its pool of $size holds: beyond it, they wait for " +
+              "one up to the pool's connectionTimeout. Set writer-lanes and reader-threads to fit the pool, or " +
+              "enlarge the pool."
+          )
+        }
+      }
 
   private def checkOpen(): Unit =
     if (closed.get()) throw new IllegalStateException(s"The database $this is closed")

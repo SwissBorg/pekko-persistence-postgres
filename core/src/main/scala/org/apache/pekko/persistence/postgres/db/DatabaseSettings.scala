@@ -81,10 +81,11 @@ final class DatabaseSettings private (
   val catalog: Option[String] = string("catalog")
   val schema: Option[String] = string("schema")
   val transactionIsolation: Option[String] = first { block =>
-    stringIn(block, "transactionIsolation").orElse(
-      // The legacy key takes the level without HikariCP's prefix (`isolation = READ_COMMITTED`)
-      stringIn(block, "isolation").map(level => if (level.startsWith("TRANSACTION_")) level else s"TRANSACTION_$level")
-    )
+    // Either name takes the level with or without HikariCP's prefix: Slick added it to both
+    // (`isolation = READ_COMMITTED`, `transactionIsolation = REPEATABLE_READ`)
+    stringIn(block, "transactionIsolation")
+      .orElse(stringIn(block, "isolation"))
+      .map(level => if (level.startsWith("TRANSACTION_")) level else s"TRANSACTION_$level")
   }
   val readOnly: Option[Boolean] = boolean("readOnly")
   val registerMbeans: Option[Boolean] = boolean("registerMbeans")

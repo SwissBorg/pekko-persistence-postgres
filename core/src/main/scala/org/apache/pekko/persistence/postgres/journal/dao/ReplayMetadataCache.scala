@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray
   * id that maps to it, and a replay takes it only if it is its own persistence id's. A miss (another persistence id put
   * its row in the slot meanwhile, or no read came before the replay) costs the replay the statement it saves otherwise.
   * Nothing is kept for longer than the next row put in the slot, so that recoveries without replay (a `Recovery.none`,
-  * say) leave nothing behind. A row taken late, out of date, costs nothing: `min_ordering` never grows, so it bounds
-  * every event of the persistence id.
+  * say) leave nothing behind. A row taken late, out of date, costs nothing: the journal metadata trigger sets
+  * `min_ordering` with the first event of the persistence id and never changes it after (the orderings of a persistence
+  * id only grow), so it bounds every event of the persistence id.
   */
 final private[dao] class ReplayMetadataCache(slotCount: Int) {
   require(slotCount > 0 && Integer.bitCount(slotCount) == 1, s"slotCount must be a power of 2, not $slotCount")

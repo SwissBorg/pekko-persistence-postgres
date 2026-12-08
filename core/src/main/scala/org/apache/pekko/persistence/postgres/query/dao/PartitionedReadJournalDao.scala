@@ -26,6 +26,10 @@ class PartitionedReadJournalDao(
   // Only deserializes: the tag resolver serves serialization
   val serializer: ByteArrayJournalSerializer = new ByteArrayJournalSerializer(serialization, tagIdResolver)
 
+  // The highest sequence number from the journal metadata row alone, then the journal for a persistence id without
+  // one, as the partitioned journal's recoveries read it: one statement reading both would lock every partition
+  override protected def readsJournalMetadataApart: Boolean = readJournalConfig.useJournalMetadata
+
   // This behaviour override is only applied here, because it is only useful on the PartitionedJournal strategy.
   // If journal_metadata knows the min ordering of a persistenceId, the queries of its events use it to help the query
   // planner to avoid scanning unnecessary partitions; otherwise they fall back to the standard behaviour.

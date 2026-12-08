@@ -141,8 +141,8 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
     }
 
   /** After an INSERT (the write is complete): creates the next partitions when the known ones end within the margin. A
-    * failure is logged and retried after a while (the next writes create what they need themselves), unless the
-    * connection failed: that is rethrown, for the lane to replace the connection.
+    * failure (a statement timeout included) is logged and retried after a while (the next writes create what they need
+    * themselves), unless the connection failed: that is rethrown, for the lane to replace the connection.
     */
   def afterInsert(connection: Connection): Unit =
     if (reach + margin >= createdUpTo && !(aheadBackoff && System.nanoTime() - aheadBackoffUntil < 0L))
@@ -172,8 +172,8 @@ final private[dao] class OrderingPartitions(journalConfig: JournalConfig, laneCo
     ()
   }
 
-  // The sequence's last value, 0 when it never gave one. pg_sequence_last_value needs USAGE on the sequence, as
-  // nextval does (reading the sequence relation would need SELECT).
+  // The sequence's last value, 0 when it never gave one. pg_sequence_last_value needs USAGE or SELECT on the sequence,
+  // where nextval accepts USAGE or UPDATE: a role granted only UPDATE needs USAGE too.
   private def lastSequenceValue(connection: Connection): Long = {
     val ps = Jdbc.prepare(connection, OrderingPartitions.LastSequenceValueSql)
     try {

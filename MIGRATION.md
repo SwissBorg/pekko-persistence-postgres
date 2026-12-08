@@ -83,8 +83,9 @@ also from the legacy `slick` block, so 0.9.x configurations keep working. Within
 - `queueSize` (10000 by default) now bounds the reads waiting for a reader thread: a read is rejected at once beyond
   it, as an action was by Slick's queue.
 - `isolation = READ_COMMITTED` is still accepted (passed to HikariCP as `TRANSACTION_READ_COMMITTED`), as well as the
-  HikariCP names `jdbcUrl`, `username`, `maximumPoolSize`, `minimumIdle` and `transactionIsolation`. Within one block
-  the HikariCP name wins, as with Slick; the `db` block wins over the legacy `slick.db` block whatever the names used.
+  HikariCP names `jdbcUrl`, `username`, `maximumPoolSize`, `minimumIdle` and `transactionIsolation`. As with Slick,
+  both isolation names take the level with or without the `TRANSACTION_` prefix. Within one block the HikariCP name
+  wins, as with Slick; the `db` block wins over the legacy `slick.db` block whatever the names used.
 - The other HikariCP settings Slick passed on still are: `exceptionOverrideClassName` (the AWS JDBC wrapper's
   failover setting), `isolateInternalQueries`, `allowPoolSuspension`, `keepAliveTime`, and the rest listed in
   `reference.conf`.
@@ -94,6 +95,10 @@ also from the legacy `slick` block, so 0.9.x configurations keep working. Within
   the file and line of the block. Only key names are logged, never values. A later version will stop reading
   `slick.db`: move the keys the warning names to `db` before then. Shared databases are read from their `db` block, as
   in 0.9.x, and log nothing.
+- A plugin block copied from another by substitution (`dump-read-journal = ${postgres-read-journal}`) inherits its
+  `db` block too, and `db` wins over the copy's own `slick.db` key by key: move a block and every block copied from it
+  to `db` in the same change, or the copies' `slick.db` overrides (a read-only endpoint, a statement timeout) stop
+  applying, with only the legacy warning to say so.
 - JNDI: the plugins that name the same data source now share one database (its threads, closed when the actor system
   terminates). Unless that data source is a HikariCP pool, set `maxConnections` to the number of connections the
   plugin may take from it: the plugin's threads then pin them; without it, they borrow a connection for each
@@ -111,7 +116,9 @@ configuration still apply. A configuration that referred to those reference entr
 
 Shared databases: every block under `pekko-persistence-postgres.shared-databases` is now a database (created when a
 plugin first uses it); 0.9.x only created those with a `profile` key. A shared database without a URL, configured with
-`dataSourceClass` and `properties`, now works.
+`dataSourceClass` and `properties`, now works. A shared database other than the one named `slick` gets the same
+defaults as a plugin's (`connectionTimeout` 180 s, `queueSize` 10000), where Slick gave it its own (30 s and 1000): set
+them in its `db` block to keep the 0.9.x values.
 
 `postgres-journal.parallelism` is unused: writes run on the writer lanes, whose number is `db.writer-lanes`.
 `postgres-journal.bufferSize` now bounds the writes queued on one writer lane.
@@ -138,7 +145,8 @@ action. The plugin now owns its threads, which borrow a connection for each batc
   so this only changes anything when two live actors share a persistence id, which 0.9.x could write in parallel.) A
   lane inserts every write queued on it in one multi-row INSERT in auto-commit mode: one round trip, no transaction. A
   failed INSERT fails every write of its batch (it is never retried, its outcome being unknown); the lane replaces its
-  connection only after a connection failure, not after a statement that failed on its own (a unique violation, say).
+  connection only after a connection failure, not after a statement that failed on its own (a unique violation, or a
+  statement timeout or cancel, SQLSTATE 57014).
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
   read journal's queries. Started on demand. Replayed events and read journal rows are deserialized on the reader
   thread that read them, and a replay's event adapters run there too (0.9.x deserialized on the stream's dispatcher).
@@ -151,7 +159,10 @@ action. The plugin now owns its threads, which borrow a connection for each batc
 What to check:
 
 - Size `maxConnections` for your load as before. By default the lanes are a quarter of the pool (2 to 4) and the
-  readers up to 8, and they borrow connections as they need them. Nothing else borrows from the plugin's pool.
+  readers up to 8, and they borrow connections as they need them. Nothing else borrows from the plugin's pool. When
+  lanes plus readers can exceed the pool (2 lanes and 8 readers on a pool of 2, say), a warning is logged once they
+  start: beyond the pool they wait for a connection up to `connectionTimeout`, a writer lane's batch included, so set
+  `writer-lanes` and `reader-threads` to fit a small pool.
 - Services where the latency of a persist after an idle period matters more than the connections held:
   `db.pin-connections = on` makes the lanes and readers keep their connections. Back to back and with persists 200 ms
   apart the latency is the same; after 700 ms idle, a pinned persist skips HikariCP's validity check on borrow, one
@@ -180,11 +191,13 @@ What to check:
   `RETURNING`), where 0.9.x took three. Partitions, each with its unique index, are created ahead of need after a write
   instead of on demand: once the writes come within half a partition of the end of the known partitions (at least two
   batches of every lane), so empty partitions exist much earlier than with 0.9.x; check anything that lists or counts
-  the journal's partitions. The partition DDL is sent as one multi-statement text, and one statement at a time when
-  that fails. The first write of each process reads `pg_sequence_last_value` (PostgreSQL 10 or later, needs USAGE on
-  the sequence) to know where the partitions end. An INSERT failing with SQLSTATE 23514 (no partition for the row)
-  creates the partitions from it and is retried once; that case, which only happens when other journals pushed the
-  sequence past the partitions created ahead, leaves a gap in `ordering`.
+  the journal's partitions. Each partition DDL statement is sent on its own, in its own transaction, as with 0.9.x
+  (sent as one text they would run in one transaction, holding a partition's lock while waiting for the journal's,
+  which deadlocks with INSERTs). The first write of each process reads `pg_sequence_last_value` (PostgreSQL 10 or
+  later) to know where the partitions end: it needs USAGE or SELECT on the sequence, where `nextval` accepts USAGE or
+  UPDATE, so a journal role granted only UPDATE on it needs USAGE. An INSERT failing with SQLSTATE 23514 (no partition
+  for the row) creates the partitions from it and is retried once; that case, which only happens when other journals
+  pushed the sequence past the partitions created ahead, leaves a gap in `ordering`.
 - Nested partitions layout: missing partitions are created on the writer lane's own connection, all in one round trip.
   The persistence id, which the DDL takes as a partition bound and cannot take as a parameter, is written as an
   escaped literal: 0.9.x wrote it as is, so a quote in a persistence id broke the DDL or ran SQL of its choosing. A
@@ -206,7 +219,8 @@ What to check:
 - Journal metadata (`use-journal-metadata`): the highest sequence number of the flat layouts takes one statement
   where 0.9.x ran two lookups. The partitioned layout reads it from the journal metadata row alone, and from the
   journal only for a persistence id without a row, as 0.9.x did: one statement that does both would lock every
-  partition of the journal (see below).
+  partition of the journal (see below). The read journal's `currentLastSequenceNumberByPersistenceId` reads it the
+  same way as the journal of its layout.
 - Replays of the partitioned layout with journal metadata bound `ordering` from below with the persistence id's
   `min_ordering`, as a parameter, as 0.9.x did with the `min_ordering` it looked up first. It comes from the
   persistence id's journal metadata row, which the highest sequence number read of the recovery looked up just before
@@ -230,14 +244,18 @@ What to check:
   `upper - keepN * n`, so once an entity is past that window each retention delete runs the new four-bound statement
   (a new pganalyze series), and deletes only the window. A snapshot left below it (an earlier delete that failed, a
   retention setting changed since) is no longer swept by a later delete, as it was with 0.9.x: delete it with
-  criteria that have no lower bound.
+  criteria that have no lower bound. This includes an entity that combines `snapshotWhen` with
+  `withRetention(RetentionCriteria.snapshotEvery(n, keepN))`, counting on the retention to delete the `snapshotWhen`
+  snapshots too: a window whose delete did not run (the entity passivated or crashed between the snapshot and its
+  delete, or the delete failed) keeps its snapshots for good. Watch the snapshot table's size, or delete periodically
+  with criteria without a lower bound.
 
 ### Statements in pganalyze and pg_stat_statements
 
 pganalyze groups statements by their fingerprint (the parse tree, constants and parameters left out). Most of the
-plugin's statements keep the fingerprint they had with Slick, with or without a `schemaName`, so their series continue
-across the upgrade. Where Slick qualified the columns of a `WHERE` clause (the journal's in-place update and logical
-delete, the snapshot deletes), the plugin qualifies them the same way, with the schema when one is configured:
+plugin's statements keep the fingerprint they had with Slick, with or without a `schemaName`, so their pganalyze series
+continue across the upgrade. Where Slick qualified the columns of a `WHERE` clause (the journal's in-place update and
+logical delete, the snapshot deletes), the plugin qualifies them the same way, with the schema when one is configured:
 
 - the journal INSERT of the plain and nested partitions layouts (one row or several: a multi-row INSERT has the
   fingerprint of the single-row one), the highest sequence number without journal metadata, the journal's in-place
@@ -245,6 +263,11 @@ delete, the snapshot deletes), the plugin qualifies them the same way, with the 
 - the read journal's queries: persistence ids, events by persistence id (with and without the `ordering` bound),
   events by tag, the next orderings and the highest ordering, the journal metadata's orderings;
 - the snapshot upsert, selects and deletes, and the tag id lookup.
+
+`pg_stat_statements` identifies a statement by its `queryid`, which, unlike the fingerprint, tells a value written in
+the text from a parameter. Slick wrote the values of the journal's logical delete and in-place update, and of the tag
+id lookup, into the text, and the plugin passes them as parameters: those three keep their pganalyze series but get a
+new `queryid`. Anything keyed on `queryid` (an exporter, a dashboard) starts new series for them.
 
 Some change by design, to save round trips, and start new series:
 
@@ -375,13 +398,22 @@ API changes for code extending the plugin's DAOs:
 - Added: `db.Sql`, the type of every statement's text, and `db.Jdbc`, which runs one. The `*Queries` and
   `JournalStatements` classes hold `Sql` values (an `Sql` is a `String` for its readers).
 - Added, with default implementations: `TagIdResolver.cachedIdsFor` and
-  `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached).
+  `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached), and
+  `LaneJob.isCompleted` (false by default: a custom job that overrides it keeps a batch whose writer throws after
+  completing every job out of the lane's failed batches).
 - Added: `JournalDaoWithReplay` (`replayMessages`),
   `BaseByteArrayJournalDao.statements` (`JournalStatements`) and the protected `minOrderingFromMetadata` and
   `deserializeReplayed`, `ByteArrayJournalSerializer.deserializeReplayed`, `Metadata.fromText`. The classes the
   plugin's own DAOs write with (`JournalRowsInsert`, `JournalWriteJob`, `JournalRowsWriter`) are internal to the
   `journal.dao` package: a custom DAO writes through the public `database.writerLanes` with its own `LaneJob` and
   `BatchWriter`, or extends `FlatJournalDao`.
+- The plugin now calls new entry points where it called the 0.9.x ones, so a subclass of the plugin's DAOs that
+  overrides an old one (to decrypt or filter events, say) compiles but is no longer called on that path: override the
+  new one instead. Recoveries call `replayMessages`, which reads events through `deserializeReplayed` (no longer
+  `messages` and `serializer.deserialize`); the read journal calls `eventsByTagBatch` (no longer `eventsByTag`), the
+  journal sequence actor `journalSequenceBatch` (no longer `journalSequence`), and `messagesWithBatch` reads its pages
+  itself (no longer through `messages`); the snapshot store calls `snapshotForCriteria` and `deleteByCriteria` for
+  criteria with a lower bound (no longer the max-bound methods).
 - Snapshot: `PostgresSnapshotStore.slickDb`/`db` replaced by `database`. `SnapshotTables` is removed; `SnapshotRow` is
   now `snapshot.dao.SnapshotRow`, and `SnapshotQueries` holds the SQL texts of its statements. `SnapshotDao` gains
   `snapshotForCriteria` and `deleteByCriteria`, which the store calls for criteria with a lower bound. Their defaults
@@ -391,7 +423,9 @@ API changes for code extending the plugin's DAOs:
   journal DAO that does not implement it fails that query). `ReadJournalQueries` and `ReadJournalMetadataQueries` take the
   table configurations instead of Slick tables and hold SQL texts. `ReadJournalDao` gains `eventsByTagBatch` and
   `journalSequenceBatch`, with default implementations. `BaseByteArrayReadJournalDao` no longer extends
-  `BaseJournalDaoWithReadMessages`: it has its own `messagesWithBatch` and declares `ec` and `mat` itself.
+  `BaseJournalDaoWithReadMessages`: it has its own `messagesWithBatch` and declares `ec` and `mat` itself. The
+  protected `readsJournalMetadataApart` (false by default, `use-journal-metadata` in `PartitionedReadJournalDao`)
+  makes `lastSequenceNumber` read the journal metadata row with a statement of its own before the journal.
 - Tags: `SimpleTagDao(database: PostgresDatabase, tagsTableCfg: TagsTableConfiguration)`, without an implicit
   `ExecutionContext`. `TagDao` gains `findOrInsert`, with a default (`find`, then `insert`). `TagTables` (with
   `EventTagTable`) is removed; `EventTagQueries` lost `add`, `selectAll`, `selectByName` and `selectById` and holds

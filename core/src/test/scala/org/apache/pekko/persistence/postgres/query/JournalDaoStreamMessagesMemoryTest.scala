@@ -5,7 +5,6 @@
 
 package org.apache.pekko.persistence.postgres.query
 
-import com.typesafe.config.{ConfigValue, ConfigValueFactory}
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.JournalConfig
@@ -29,16 +28,15 @@ import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 
 object JournalDaoStreamMessagesMemoryTest {
-
-  val configOverrides: Map[String, ConfigValue] = Map(
-    "postgres-journal.fetch-size" -> ConfigValueFactory.fromAnyRef("100")
-  )
-
   val MB = 1024 * 1024
 }
 
+/** `messagesWithBatch` reads a large journal page by page (pages of `batchSize` rows, each a LIMIT-ed query), so that
+  * the heap holds a page at a time rather than the whole journal. Nothing streams at the driver level: each page is one
+  * result set, read whole.
+  */
 abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
-    extends QueryTestSpec(schemaType.configName, JournalDaoStreamMessagesMemoryTest.configOverrides)
+    extends QueryTestSpec(schemaType.configName)
     with should.Matchers {
   import JournalDaoStreamMessagesMemoryTest.MB
 
@@ -53,9 +51,9 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
 
   val memoryMBean: MemoryMXBean = ManagementFactory.getMemoryMXBean
 
-  behavior.of("Replaying Persistence Actor")
+  behavior.of("Reading the messages of a persistence id in pages")
 
-  it should "stream events" in {
+  it should "hold a page at a time" in {
     withActorSystem { implicit system: ActorSystem =>
       val database = DatabaseExtension(system).database(cfg)
       try {

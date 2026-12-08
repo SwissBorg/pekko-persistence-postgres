@@ -15,7 +15,7 @@ import scala.util.Try
 object WriterLanesSpec {
 
   /** Inserts (pid, seq) rows; sleeps first when a job asks for it, to hold the lane while other jobs queue up. */
-  final class TestWriter(val maxBatchWeight: Int) extends BatchWriter[TestJob] {
+  class TestWriter(val maxBatchWeight: Int) extends BatchWriter[TestJob] {
     // jobs per batch and backend process id, for the batches written
     val batches = new ConcurrentLinkedQueue[(Int, Int)]()
     // backend process id of every batch attempted, written or not
@@ -51,6 +51,7 @@ object WriterLanesSpec {
     override val weight: Int = seqs.size
     override def succeed(): Unit = promise.trySuccess(())
     override def fail(cause: Throwable): Unit = promise.tryFailure(cause)
+    override def isCompleted: Boolean = promise.isCompleted
     def future: Future[Unit] = promise.future
   }
 
@@ -212,6 +213,43 @@ class WriterLanesSpec extends SimpleSpec {
     }
   }
 
+  it should "keep its connection after a statement timeout, and fail only the batch that timed out" in {
+    val dataSource = new CountingDataSource(simple())
+    withLanes(dataSource, lanes = 1) { lanes =>
+      val writer = new TestWriter(maxBatchWeight = 100)
+      val first = new TestJob("pid-timeout", Seq(1L), writer)
+      lanes.submit("pid-timeout", first)
+      first.future.futureValue
+      val firstBackend = writer.batches.asScala.head._2
+
+      // a statement_timeout on the lane's connection, then a batch that sleeps past it: the server cancels it (57014)
+      val slowWriter = new TestWriter(maxBatchWeight = 100) {
+        override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
+          val st = connection.createStatement()
+          try st.execute("set statement_timeout = '200ms'")
+          finally st.close()
+          super.write(connection, jobs)
+        }
+      }
+      val slow = new TestJob("pid-timeout", Seq(2L), slowWriter, sleepMillis = 2000)
+      lanes.submit("pid-timeout", slow)
+      slow.future.failed.futureValue match {
+        case e: SQLException => e.getSQLState shouldBe "57014"
+        case other           => fail(s"expected a statement timeout, got $other")
+      }
+      rowsOf("pid-timeout") shouldBe List(1L)
+
+      val next = new TestJob("pid-timeout", Seq(3L), writer)
+      lanes.submit("pid-timeout", next)
+      next.future.futureValue
+      // the same backend: the lane kept its connection, which the next write used
+      slowWriter.attempts.asScala.toList shouldBe List(firstBackend)
+      writer.batches.asScala.last._2 shouldBe firstBackend
+      rowsOf("pid-timeout") shouldBe List(1L, 3L)
+      dataSource.borrowed.get shouldBe 1
+      dataSource.closed.get shouldBe 0
+    }
+  }
   it should "replace its connection after a connection failure, then write on a fresh one" in {
     val dataSource = new CountingDataSource(simple())
     withLanes(dataSource, lanes = 1) { lanes =>
@@ -447,6 +485,24 @@ class WriterLanesSpec extends SimpleSpec {
       duplicate.future.failed.futureValue shouldBe a[SQLException]
       eventually(lanes.stats(0).batches shouldBe 2L)
       (lanes.stats(0).failedBatches, lanes.stats(0).jobs) shouldBe (1L, 2L)
+    }
+  }
+
+  it should "not count as failed a batch whose writer throws after completing its jobs" in {
+    withLanes(simple(), lanes = 1) { lanes =>
+      // As the partitioned layout does: the jobs complete once written, then the partitions ahead fail to be created
+      val writer = new TestWriter(maxBatchWeight = 100) {
+        override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
+          super.write(connection, jobs)
+          jobs.foreach(_.succeed())
+          throw new SQLException("after the write", "08006")
+        }
+      }
+      val job = new TestJob("pid", Seq(1L), writer)
+      lanes.submit("pid", job)
+      job.future.futureValue
+      eventually(lanes.stats(0).batches shouldBe 1L)
+      lanes.stats(0).failedBatches shouldBe 0L
     }
   }
 

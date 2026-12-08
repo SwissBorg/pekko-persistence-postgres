@@ -80,4 +80,21 @@ class PartitionedReadLocksTest
       fromFirstEvent should be <= 40
     }
   }
+
+  "The highest sequence number of a persistence id" should "be read from its journal metadata row without locking the partitions" in {
+    write(s"filler-${UUID.randomUUID()}", (1L to 300L).toList)
+    val pid = s"locks-highest-${UUID.randomUUID()}"
+    write(pid, (1L to 6L).toList)
+    val partitions = journalPartitions
+    partitions should be >= 30
+
+    val highest = heldAfter(readJournal.highestSequenceNr(_, pid) shouldBe 6L)
+    // Without a journal metadata row (none for an unknown persistence id), from the journal: 0
+    heldAfter(readJournal.highestSequenceNr(_, s"unknown-${UUID.randomUUID()}") shouldBe 0L)
+    val locks = s"$partitions partitions, locks of the highest sequence number: $highest"
+    info(locks)
+    withClue(s"$locks: ") {
+      highest should be <= 6
+    }
+  }
 }

@@ -177,7 +177,7 @@ class DatabaseSettingsSpec extends SimpleSpec {
     settings.initializationFailTimeout shouldBe -1L
   }
 
-  it should "read the transaction isolation under both names, the legacy one without HikariCP's prefix" in {
+  it should "read the transaction isolation under both names, with or without HikariCP's prefix" in {
     DatabaseSettings(ConfigFactory.parseString("slick.db.isolation = READ_COMMITTED")).transactionIsolation shouldBe
       Some("TRANSACTION_READ_COMMITTED")
     DatabaseSettings(ConfigFactory.parseString("db.isolation = TRANSACTION_SERIALIZABLE")).transactionIsolation shouldBe
@@ -185,6 +185,10 @@ class DatabaseSettingsSpec extends SimpleSpec {
     DatabaseSettings(
       ConfigFactory.parseString("db.transactionIsolation = TRANSACTION_REPEATABLE_READ")
     ).transactionIsolation shouldBe Some("TRANSACTION_REPEATABLE_READ")
+    // As Slick read it in 0.9.x: the level without the prefix under HikariCP's name too
+    DatabaseSettings(
+      ConfigFactory.parseString("slick.db.transactionIsolation = READ_COMMITTED")
+    ).transactionIsolation shouldBe Some("TRANSACTION_READ_COMMITTED")
     DatabaseSettings(ConfigFactory.empty).transactionIsolation shouldBe None
   }
 
@@ -421,16 +425,32 @@ class DatabaseSettingsSpec extends SimpleSpec {
     databaseWarnings(createAndClose("db.maxConnections = 4")).filter(_.contains("legacy slick block")) shouldBe empty
   }
 
-  "A database whose threads borrow their connections" should "warn when the configured lanes and readers exceed its pool" in {
-    def oversubscribed(config: String): List[String] =
-      databaseWarnings(createAndClose(config)).filter(_.contains("may borrow more connections"))
+  "A database whose threads borrow their connections" should "warn when its lanes and readers exceed its pool, once they start" in {
+    def oversubscribed(config: String, withLanes: Boolean = true): List[String] =
+      databaseWarnings {
+        val db =
+          PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString(config), allowShutdown = true, () => ())
+        try {
+          if (withLanes) db.writerLanes
+          db.readers
+        } finally db.close()
+      }.filter(_.contains("may borrow more connections"))
     val warnings = oversubscribed("db { maxConnections = 10, writer-lanes = 4 }")
     warnings should have size 1
     warnings.head should include("4 writer lanes and up to 8 reader threads")
     oversubscribed("db { maxConnections = 10, reader-threads = 12 }") should have size 1
-    // within the pool, or the defaults (documented as they are)
+    // the defaults too: 2 lanes and 8 readers on a pool of 4
+    oversubscribed("db { maxConnections = 4 }").map(_.contains("2 writer lanes and up to 8 reader threads")) shouldBe
+      List(true)
+    // without lanes (a snapshot store's database), the readers alone
+    oversubscribed("db { maxConnections = 4 }", withLanes = false).map(
+      _.contains("its up to 8 reader threads")
+    ) shouldBe
+      List(true)
+    // within the pool
     oversubscribed("db { maxConnections = 10, writer-lanes = 2 }") shouldBe empty
-    oversubscribed("db { maxConnections = 4 }") shouldBe empty
+    oversubscribed("db { maxConnections = 10 }") shouldBe empty
+    oversubscribed("db { maxConnections = 8 }", withLanes = false) shouldBe empty
     // pinned threads are capped at the pool instead
     oversubscribed("db { maxConnections = 10, writer-lanes = 4, pin-connections = on }") shouldBe empty
   }

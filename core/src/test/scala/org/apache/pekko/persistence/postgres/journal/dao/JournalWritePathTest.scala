@@ -200,6 +200,33 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
     a[java.sql.SQLException] should be thrownBy partitions.attach(closed, Vector(missing))
   }
 
+  it should "fail the whole batch when creating partitions times out, rather than wait as long for each job" in {
+    val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+    val a = job(s"timeout-a-${UUID.randomUUID()}", Seq(1L))
+    val b = job(s"timeout-b-${UUID.randomUUID()}", Seq(1L))
+    TestDataSources.withConnection { locker =>
+      locker.setAutoCommit(false)
+      val lock = locker.createStatement()
+      try {
+        // the journal held, as by a long transaction: creating a partition of it waits, until its statement_timeout
+        lock.execute("lock table only journal in access exclusive mode")
+        TestDataSources.withConnection { connection =>
+          Jdbc.execute(connection, Sql.unsafe("set statement_timeout = '300ms'"))(Jdbc.NoParameters)
+          val timedOut = the[java.sql.SQLException] thrownBy partitions.attach(connection, Vector(a, b))
+          timedOut.getSQLState shouldBe "57014"
+          // thrown at the first job's timeout: the lane fails both, neither was failed (nor waited for) on its own
+          (a.future.isCompleted, b.future.isCompleted) shouldBe ((false, false))
+          locker.rollback()
+          // the connection is still usable: once the journal is free, the same jobs get their partitions
+          partitions.attach(connection, Vector(a, b)) shouldBe Vector(a, b)
+        }
+      } finally {
+        lock.close()
+        locker.rollback()
+      }
+    }
+  }
+
   it should "make the lane replace a connection that failed while creating partitions" in {
     // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
     // connection, and every write of a new persistence id on that lane failed on it (with pinned connections: a
