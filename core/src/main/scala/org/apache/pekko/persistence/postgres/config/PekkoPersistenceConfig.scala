@@ -15,12 +15,6 @@ object ConfigKeys {
   val useJournalMetadata = "use-journal-metadata"
 }
 
-class SlickConfiguration(config: Config) {
-  val jndiName: Option[String] = config.as[String]("jndiName").trim
-  val jndiDbName: Option[String] = config.as[String]("jndiDbName")
-  override def toString: String = s"SlickConfiguration($jndiName,$jndiDbName)"
-}
-
 class JournalTableColumnNames(config: Config) {
   private val cfg = config.asConfig("tables.journal.columnNames")
   val ordering: String = cfg.as[String]("ordering", "ordering")

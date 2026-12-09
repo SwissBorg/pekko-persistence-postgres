@@ -3,13 +3,13 @@ package org.apache.pekko.persistence.postgres.query
 import com.typesafe.config.{ConfigValue, ConfigValueFactory}
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.PersistentRepr
-import org.apache.pekko.persistence.postgres.journal.dao.{ByteArrayJournalSerializer, JournalQueries}
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, TestDataSources}
+import org.apache.pekko.persistence.postgres.journal.dao.ByteArrayJournalSerializer
 import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTagDao}
 import org.apache.pekko.persistence.postgres.util.Schema
 import org.apache.pekko.persistence.postgres.util.Schema.SchemaType
 import org.apache.pekko.persistence.query.NoOffset
 import org.apache.pekko.serialization.SerializationExtension
-import org.apache.pekko.stream.scaladsl.{Sink, Source}
 
 import scala.concurrent.duration.*
 
@@ -36,52 +36,38 @@ class CurrentEventsByTagWithGapsTest
 
     withActorSystem { implicit system: ActorSystem =>
       import system.dispatcher
-      withDatabase { db =>
-        import org.apache.pekko.persistence.postgres.db.ExtendedPostgresProfile.api.*
-        db.run {
-          val tableConf = journalConfig.journalTableConfiguration
-          val schema = tableConf.schemaName.getOrElse("public")
-          val partitionPrefix = journalConfig.partitionsConfig.prefix
-          val partitionName = s"$schema.${partitionPrefix}_1"
-          val journalTableName = s"$schema.${tableConf.tableName}"
-          sqlu"""CREATE TABLE IF NOT EXISTS #$partitionName PARTITION OF #$journalTableName FOR VALUES FROM (0) TO (#${Long.MaxValue})"""
-        }.futureValue
+      val tableConf = journalConfig.journalTableConfiguration
+      val schema = tableConf.schemaName.getOrElse("public")
+      val partitionPrefix = journalConfig.partitionsConfig.prefix
+      val partitionName = s"$schema.${partitionPrefix}_1"
+      val journalTableName = s"$schema.${tableConf.tableName}"
+      TestDataSources.executeSql(
+        s"""CREATE TABLE IF NOT EXISTS $partitionName PARTITION OF $journalTableName FOR VALUES FROM (0) TO (${Long.MaxValue})"""
+      )
 
-        val journalTable = schemaType.table(journalConfig.journalTableConfiguration)
-        val journalQueries = new JournalQueries(journalTable)
-        val journalOps = new JavaDslPostgresReadJournalOperations(system)
-        val tag = "testTag"
+      val journalOps = new JavaDslPostgresReadJournalOperations(system)
+      val tag = "testTag"
 
-        val tagDao = new SimpleTagDao(db, journalConfig.tagsTableConfiguration)
-        val serializer = new ByteArrayJournalSerializer(
-          SerializationExtension(system),
-          new CachedTagIdResolver(tagDao, journalConfig.tagsConfig)
-        )
+      val database = DatabaseExtension(system).database(cfg)
+      val tagDao = new SimpleTagDao(database, journalConfig.tagsTableConfiguration)
+      val serializer = new ByteArrayJournalSerializer(
+        SerializationExtension(system),
+        new CachedTagIdResolver(tagDao, journalConfig.tagsConfig)
+      )
 
-        val numElements = 1000
-        val gapSize = 10000
-        val firstElement = 100000000
-        val lastElement = firstElement + (numElements * gapSize)
-        val expectedTotalNumElements = 1 + numElements
-        Source
-          .fromIterator(() => (firstElement to lastElement by gapSize).iterator)
-          .flatMapConcat { id =>
-            Source.future {
-              serializer.serialize(PersistentRepr("Hello", id, "perId"), Set(tag)).map(_.copy(ordering = id))
-            }
-          }
-          .grouped(10000)
-          .mapAsync(4) { rows =>
-            db.run(journalQueries.writeJournalRows(rows))
-          }
-          .runWith(Sink.ignore)
-          .futureValue
+      val numElements = 1000
+      val gapSize = 10000
+      val firstElement = 100000000
+      val lastElement = firstElement + (numElements * gapSize)
+      val expectedTotalNumElements = 1 + numElements
+      val rows = (firstElement to lastElement by gapSize).map { id =>
+        serializer.serialize(PersistentRepr("Hello", id, "perId"), Set(tag)).futureValue.copy(ordering = id)
+      }
+      TestJournalRows.insertWithOrdering(tableConf, rows.iterator)
 
-        journalOps.withCurrentEventsByTag(5.minutes)(tag, NoOffset) { tp =>
-          val allEvents = tp.toStrict(atMost = 5.minutes)
-          allEvents.size should equal(expectedTotalNumElements)
-        }
-
+      journalOps.withCurrentEventsByTag(5.minutes)(tag, NoOffset) { tp =>
+        val allEvents = tp.toStrict(atMost = 5.minutes)
+        allEvents.size should equal(expectedTotalNumElements)
       }
     }
 

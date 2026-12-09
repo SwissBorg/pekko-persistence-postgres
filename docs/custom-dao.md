@@ -32,20 +32,29 @@ For example, implementing a Journal Log table that stores all persistenceId, seq
 
 You only have to implement two interfaces `org.apache.pekko.persistence.postgres.journal.dao.JournalDao` and/or `org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotDao`. 
 
+A `SnapshotDao` gets criteria with a lower bound (`minSequenceNr` or `minTimestamp`) through `snapshotForCriteria` and `deleteByCriteria`. Their defaults ignore the lower bounds and call the methods of the upper bounds: override them to honour all four bounds, as `ByteArraySnapshotDao` does.
+
 For example, take a look at the following two custom DAOs:
 
 ```scala
-class MyCustomJournalDao(db: Database, journalConfig: JournalConfig, serialization: Serialization)(implicit ec: ExecutionContext, mat: Materializer) extends JournalDao {
+class MyCustomJournalDao(database: PostgresDatabase, journalConfig: JournalConfig, serialization: Serialization)(implicit ec: ExecutionContext, mat: Materializer) extends JournalDao {
     // snip
 }
 
-class MyCustomSnapshotDao(db: JdbcBackend#Database, snapshotConfig: SnapshotConfig, serialization: Serialization)(implicit ec: ExecutionContext, val mat: Materializer) extends SnapshotDao {
+class MyCustomSnapshotDao(database: PostgresDatabase, snapshotConfig: SnapshotConfig, serialization: Serialization)(implicit ec: ExecutionContext, val mat: Materializer) extends SnapshotDao {
     // snip
 }
 ```
 
-As you can see, the custom DAOs get a _Slick database_, the journal or snapshot _configuration_, an _org.apache.pekko.serialization.Serialization_, an _ExecutionContext_ and _Materializer_ injected after constructed.
+As you can see, the custom DAOs get the plugin's _database_ (`org.apache.pekko.persistence.postgres.db.PostgresDatabase`), the journal or snapshot _configuration_, an _org.apache.pekko.serialization.Serialization_, an _ExecutionContext_ and _Materializer_ injected after constructed.
+A custom read journal DAO (`postgres-read-journal.dao`, implementing `org.apache.pekko.persistence.postgres.query.dao.ReadJournalDao`) gets the same arguments, with the `ReadJournalConfig` and a `TagIdResolver` after the `Serialization`.
 You should register the Fully Qualified Class Name in application.conf so that the custom DAOs will be used.
+
+The database gives a DAO the threads it runs its statements on, each with a pinned connection (see [Connections and threads](deadlocks)):
+
+- `database.readers.run { connection => ... }` runs JDBC work on a reader thread and returns a `Future` completed on that thread. A statement that needs no transaction should run in auto-commit mode (the connection's default); a task that opens a transaction must end it.
+- `org.apache.pekko.persistence.postgres.db.Jdbc` runs a statement synchronously on a connection, in one round trip: its SQL text, a function setting its parameters on the `PreparedStatement` and, for a query, a function reading each row from the `ResultSet`. The SQL text is an `org.apache.pekko.persistence.postgres.db.Sql`, not a `String`: write it with the `sql` interpolator, whose arguments must be `Sql` too (`Sql.identifier` for a table or column name, `Sql.literal` for a value that cannot be a parameter), or wrap text written in full in your code with `Sql.unsafe`. Values go through the statement's parameters. To run a statement yourself (a batch, a streamed result), prepare it with `Jdbc.prepare(connection, sql)`, which takes an `Sql` where JDBC's `prepareStatement` takes any `String`. `org.apache.pekko.persistence.postgres.db.RowCodecs` sets and reads the plugin's column and row types (journal and snapshot rows, `jsonb` metadata, `int[]` tags) as the default DAOs do.
+- `database.writerLanes` runs writes in order per key, batching the writes queued behind each other (`LaneJob`, `BatchWriter`): see `FlatJournalDao` and `JournalWriteJob`.
 
 For more information please review the two default implementations `org.apache.pekko.persistence.postgres.journal.dao.FlatJournalDao` and `org.apache.pekko.persistence.postgres.snapshot.dao.ByteArraySnapshotDao` or the demo custom DAO example from the [demo-akka-persistence-postgres](https://github.com/mkubala/demo-akka-persistence-postgres) site.
 > :warning: Please note that this library is based on Pekko, but demo uses an older version of `akka-persistence-postgres` and there might be inconsistencies between the documentation and the provided code

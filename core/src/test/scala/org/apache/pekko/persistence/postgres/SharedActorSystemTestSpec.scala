@@ -8,7 +8,6 @@ package org.apache.pekko.persistence.postgres
 import com.typesafe.config.{Config, ConfigFactory, ConfigValue}
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.postgres.config.{JournalConfig, ReadJournalConfig}
-import org.apache.pekko.persistence.postgres.db.SlickExtension
 import org.apache.pekko.persistence.postgres.query.javadsl.PostgresReadJournal
 import org.apache.pekko.persistence.postgres.util.DropCreate
 import org.apache.pekko.serialization.SerializationExtension
@@ -36,12 +35,10 @@ abstract class SharedActorSystemTestSpec(val config: Config) extends SimpleSpec 
 
   val cfg = config.getConfig("postgres-journal")
   val journalConfig = new JournalConfig(cfg)
-  lazy val db = SlickExtension(system).database(cfg).database
   val readJournalConfig = new ReadJournalConfig(config.getConfig(PostgresReadJournal.Identifier))
 
   override protected def afterAll(): Unit = {
     super.afterAll()
-    db.close()
     system.terminate().futureValue
   }
 }

@@ -5,7 +5,7 @@
 
 package org.apache.pekko.persistence.postgres.journal.dao
 
-import org.apache.pekko.persistence.AtomicWrite
+import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 
 import scala.concurrent.Future
 import scala.util.Try
@@ -25,4 +25,21 @@ trait JournalDao extends JournalDaoWithReadMessages {
     *   [[org.apache.pekko.persistence.journal.AsyncWriteJournal.asyncWriteMessages(messages)]]
     */
   def asyncWriteMessages(messages: Seq[AtomicWrite]): Future[Seq[Try[Unit]]]
+}
+
+/** A [[JournalDao]] that replays the events of a persistence id itself, without Pekko Streams. The journal recovers a
+  * persistent actor through [[replayMessages]] when its DAO implements this trait, through
+  * [[JournalDaoWithReadMessages.messagesWithBatch]] otherwise.
+  */
+trait JournalDaoWithReplay extends JournalDao {
+
+  /** Calls `recoveryCallback` with each event of the persistence id that is not deleted, with a sequence number from
+    * `fromSequenceNr` to `toSequenceNr` (both included), in sequence number order, at most `max` of them, one after the
+    * other (never concurrently), on a thread of the DAO's choosing. The future completes after the last call, or fails
+    * with the first error (reading, deserializing, or thrown by the callback), after which the callback is not called
+    * any more.
+    */
+  def replayMessages(persistenceId: String, fromSequenceNr: Long, toSequenceNr: Long, max: Long)(
+      recoveryCallback: PersistentRepr => Unit
+  ): Future[Unit]
 }

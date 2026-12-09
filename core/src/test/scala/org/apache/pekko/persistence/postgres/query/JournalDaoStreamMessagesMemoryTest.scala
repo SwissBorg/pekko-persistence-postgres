@@ -5,10 +5,10 @@
 
 package org.apache.pekko.persistence.postgres.query
 
-import com.typesafe.config.{ConfigValue, ConfigValueFactory}
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.postgres.config.JournalConfig
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.journal.dao.JournalDao
 import org.apache.pekko.persistence.postgres.util.Schema.{NestedPartitions, Partitioned, Plain, SchemaType}
 import org.apache.pekko.serialization.{Serialization, SerializationExtension}
@@ -18,7 +18,6 @@ import org.apache.pekko.stream.testkit.scaladsl.TestSink
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should
 import org.slf4j.LoggerFactory
-import slick.jdbc.JdbcBackend.Database
 
 import java.lang.management.{ManagementFactory, MemoryMXBean}
 import java.util.UUID
@@ -29,16 +28,15 @@ import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 
 object JournalDaoStreamMessagesMemoryTest {
-
-  val configOverrides: Map[String, ConfigValue] = Map(
-    "postgres-journal.fetch-size" -> ConfigValueFactory.fromAnyRef("100")
-  )
-
   val MB = 1024 * 1024
 }
 
+/** `messagesWithBatch` reads a large journal page by page (pages of `batchSize` rows, each a LIMIT-ed query), so that
+  * the heap holds a page at a time rather than the whole journal. Nothing streams at the driver level: each page is one
+  * result set, read whole.
+  */
 abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
-    extends QueryTestSpec(schemaType.configName, JournalDaoStreamMessagesMemoryTest.configOverrides)
+    extends QueryTestSpec(schemaType.configName)
     with should.Matchers {
   import JournalDaoStreamMessagesMemoryTest.MB
 
@@ -53,11 +51,12 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
 
   val memoryMBean: MemoryMXBean = ManagementFactory.getMemoryMXBean
 
-  behavior.of("Replaying Persistence Actor")
+  behavior.of("Reading the messages of a persistence id in pages")
 
-  it should "stream events" in {
+  it should "hold a page at a time" in {
     withActorSystem { implicit system: ActorSystem =>
-      withDatabase { db =>
+      val database = DatabaseExtension(system).database(cfg)
+      try {
         implicit val mat: Materializer = SystemMaterializer(system).materializer
         implicit val ec: ExecutionContextExecutor = system.dispatcher
 
@@ -65,7 +64,7 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
         val dao = {
           val fqcn = journalConfig.pluginConfig.dao
           val args = Seq(
-            (classOf[Database], db),
+            (classOf[PostgresDatabase], database),
             (classOf[JournalConfig], journalConfig),
             (classOf[Serialization], SerializationExtension(system)),
             (classOf[ExecutionContext], ec),
@@ -152,7 +151,7 @@ abstract class JournalDaoStreamMessagesMemoryTest(val schemaType: SchemaType)
         (usedAfter - usedBefore) should be <= (10L * MB)
 
         probe.cancel()
-      }
+      } finally database.close()
     }
   }
 }

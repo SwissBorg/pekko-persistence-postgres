@@ -5,16 +5,21 @@
 
 package org.apache.pekko.persistence.postgres.query
 
+import com.typesafe.config.ConfigValue
 import org.apache.pekko.Done
 import org.apache.pekko.pattern.ask
 import org.apache.pekko.persistence.postgres.query.EventAdapterTest.{Event, TaggedAsyncEvent}
+import org.apache.pekko.persistence.postgres.query.dao.PartitionedReadJournalDaoTest
 import org.apache.pekko.persistence.postgres.util.Schema.{NestedPartitions, Partitioned, Plain, SchemaType}
 import org.apache.pekko.persistence.query.{EventEnvelope, Offset, Sequence}
 
 import scala.concurrent.Future
 import scala.concurrent.duration.*
 
-abstract class EventsByPersistenceIdTest(val schemaType: SchemaType) extends QueryTestSpec(schemaType.configName) {
+abstract class EventsByPersistenceIdTest(
+    val schemaType: SchemaType,
+    configOverrides: Map[String, ConfigValue] = Map.empty
+) extends QueryTestSpec(schemaType.configName, configOverrides) {
   import QueryTestSpec.EventEnvelopeProbeOps
 
   it should "not find any events for unknown pid" in withActorSystem { implicit system =>
@@ -335,5 +340,8 @@ abstract class EventsByPersistenceIdTest(val schemaType: SchemaType) extends Que
 class NestedPartitionsScalaEventsByPersistenceIdTest extends EventsByPersistenceIdTest(NestedPartitions)
 
 class PartitionedScalaEventsByPersistenceIdTest extends EventsByPersistenceIdTest(Partitioned)
+
+class PartitionedReadDaoWithJournalMetadataScalaEventsByPersistenceIdTest
+    extends EventsByPersistenceIdTest(Partitioned, PartitionedReadJournalDaoTest.configOverrides)
 
 class PlainScalaEventsByPersistenceIdTest extends EventsByPersistenceIdTest(Plain)

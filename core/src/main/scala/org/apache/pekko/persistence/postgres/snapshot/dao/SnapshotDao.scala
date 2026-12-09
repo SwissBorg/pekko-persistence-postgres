@@ -5,7 +5,7 @@
 
 package org.apache.pekko.persistence.postgres.snapshot.dao
 
-import org.apache.pekko.persistence.SnapshotMetadata
+import org.apache.pekko.persistence.{SnapshotMetadata, SnapshotSelectionCriteria}
 
 import scala.concurrent.Future
 
@@ -33,6 +33,27 @@ trait SnapshotDao {
       sequenceNr: Long,
       timestamp: Long
   ): Future[Option[(SnapshotMetadata, Any)]]
+
+  /** The most recent snapshot within every bound of `criteria`, each inclusive. The snapshot store calls it only for
+    * criteria with a lower bound (`minSequenceNr` or `minTimestamp` above 0); the others go to the methods above.
+    *
+    * The default ignores the lower bounds, as 0.9.x did, so that a DAO written for 0.9.x keeps working: it may return a
+    * snapshot below them. Override it to honour them.
+    */
+  def snapshotForCriteria(
+      persistenceId: String,
+      criteria: SnapshotSelectionCriteria
+  ): Future[Option[(SnapshotMetadata, Any)]] =
+    snapshotForMaxSequenceNrAndMaxTimestamp(persistenceId, criteria.maxSequenceNr, criteria.maxTimestamp)
+
+  /** Deletes the snapshots within every bound of `criteria`, each inclusive. The snapshot store calls it only for
+    * criteria with a lower bound, as [[snapshotForCriteria]].
+    *
+    * The default ignores the lower bounds, as 0.9.x did: it also deletes the snapshots below them. Override it to
+    * honour them.
+    */
+  def deleteByCriteria(persistenceId: String, criteria: SnapshotSelectionCriteria): Future[Unit] =
+    deleteUpToMaxSequenceNrAndMaxTimestamp(persistenceId, criteria.maxSequenceNr, criteria.maxTimestamp)
 
   def delete(persistenceId: String, sequenceNr: Long): Future[Unit]
 

@@ -7,7 +7,8 @@ package org.apache.pekko.persistence.postgres
 package journal.dao
 
 import io.circe.{Decoder, Encoder}
-import org.apache.pekko.persistence.PersistentRepr
+import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
+import org.apache.pekko.persistence.journal.Tagged
 import org.apache.pekko.persistence.postgres.journal.dao.ByteArrayJournalSerializer.Metadata
 import org.apache.pekko.persistence.postgres.serialization.FlowPersistentReprSerializer
 import org.apache.pekko.persistence.postgres.tag.TagIdResolver
@@ -15,68 +16,112 @@ import org.apache.pekko.serialization.{Serialization, Serializers}
 
 import scala.collection.immutable.*
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 class ByteArrayJournalSerializer(serialization: Serialization, tagConverter: TagIdResolver)(implicit
     val executionContext: ExecutionContext
 ) extends FlowPersistentReprSerializer[JournalRow] {
 
-  override def serialize(persistentRepr: PersistentRepr, tags: Set[String]): Future[JournalRow] = {
+  override def serialize(persistentRepr: PersistentRepr, tags: Set[String]): Future[JournalRow] =
+    if (tags.isEmpty) Future.fromTry(toJournalRow(persistentRepr, Nil))
+    else
+      tagConverter.getOrAssignIdsFor(tags).flatMap { ids =>
+        Future.fromTry(toJournalRow(persistentRepr, ids.values.toList))
+      }
+
+  override def serializeSynchronously(messages: Seq[AtomicWrite]): Option[Seq[Try[Seq[JournalRow]]]] = {
+    val serialized = Vector.newBuilder[Try[Seq[JournalRow]]]
+    val writes = messages.iterator
+    while (writes.hasNext) {
+      val rows = Vector.newBuilder[JournalRow]
+      var failure: Throwable = null
+      val reprs = writes.next().payload.iterator
+      while (reprs.hasNext && (failure eq null)) {
+        val next = reprs.next()
+        val (repr, tags) = next.payload match {
+          case Tagged(payload, tags) => (next.withPayload(payload), tags)
+          case _                     => (next, Set.empty[String])
+        }
+        val tagIds =
+          if (tags.isEmpty) Nil
+          else
+            tagConverter.cachedIdsFor(tags) match {
+              case Some(ids) => ids
+              case None      => return None
+            }
+        toJournalRow(repr, tagIds) match {
+          case Success(row) => rows += row
+          case Failure(e)   => failure = e
+        }
+      }
+      serialized += (if (failure eq null) Success(rows.result()) else Failure(failure))
+    }
+    Some(serialized.result())
+  }
+
+  private def toJournalRow(persistentRepr: PersistentRepr, tagIds: List[Int]): Try[JournalRow] = Try {
     import io.circe.syntax.*
-    val convertedTagsFut = {
-      if (tags.nonEmpty) tagConverter.getOrAssignIdsFor(tags).map(_.values)
-      else Future.successful(Nil)
-    }
     val payload: AnyRef = persistentRepr.payload.asInstanceOf[AnyRef]
-    val serializedEventFut: Future[Array[Byte]] = Future.fromTry(serialization.serialize(payload))
-    for {
-      serializer <- Future.fromTry(Try(serialization.findSerializerFor(payload)))
-      convertedTags <- convertedTagsFut
-      serializedEvent <- serializedEventFut
-    } yield {
-      val serId = serializer.identifier
-      val serManifest = Serializers.manifestFor(serializer, payload)
-      val meta =
-        Metadata(
-          serId,
-          Option(serManifest).filterNot(_.trim.isEmpty),
-          Option(persistentRepr.manifest).filterNot(_.trim.isEmpty),
-          persistentRepr.writerUuid,
-          persistentRepr.timestamp
-        )
-      JournalRow(
-        Long.MinValue,
-        persistentRepr.deleted,
-        persistentRepr.persistenceId,
-        persistentRepr.sequenceNr,
-        serializedEvent,
-        convertedTags.toList,
-        meta.asJson
+    val serializer = serialization.findSerializerFor(payload)
+    // serialize rather than toBinary: it provides the transport information serializers of actor refs need
+    val serializedEvent = serialization.serialize(payload).get
+    val meta =
+      Metadata(
+        serializer.identifier,
+        Option(Serializers.manifestFor(serializer, payload)).filterNot(_.trim.isEmpty),
+        Option(persistentRepr.manifest).filterNot(_.trim.isEmpty),
+        persistentRepr.writerUuid,
+        persistentRepr.timestamp
       )
-    }
+    JournalRow(
+      Long.MinValue,
+      persistentRepr.deleted,
+      persistentRepr.persistenceId,
+      persistentRepr.sequenceNr,
+      serializedEvent,
+      tagIds,
+      meta.asJson
+    )
   }
 
   override def deserialize(journalRow: JournalRow): Try[(PersistentRepr, Long)] =
     for {
       metadata <- journalRow.metadata.as[Metadata].toTry
-      e <- serialization.deserialize(journalRow.message, metadata.serId, metadata.serManifest.getOrElse(""))
-    } yield {
-      (
-        PersistentRepr(
-          e,
-          journalRow.sequenceNumber,
-          journalRow.persistenceId,
-          metadata.eventManifest.getOrElse(""),
-          // not used, marked as deprecated (https://github.com/akka/akka/issues/27278)
-          deleted = false,
-          // not used, marked as deprecated (https://github.com/akka/akka/issues/27278
-          sender = null,
-          metadata.writerUuid
-        ).withTimestamp(metadata.timestamp),
-        journalRow.ordering
-      )
-    }
+      repr <- toPersistentRepr(journalRow.persistenceId, journalRow.sequenceNumber, journalRow.message, metadata)
+    } yield (repr, journalRow.ordering)
 
+  /** Deserializes an event read by a replay, from the columns a replay reads: the event's payload and the text of its
+    * `metadata` (a SQL NULL fails, as `Json.Null` does in [[deserialize]]).
+    */
+  def deserializeReplayed(
+      persistenceId: String,
+      sequenceNr: Long,
+      message: Array[Byte],
+      metadataText: String
+  ): Try[PersistentRepr] =
+    Metadata.fromText(metadataText).flatMap(toPersistentRepr(persistenceId, sequenceNr, message, _))
+
+  private def toPersistentRepr(
+      persistenceId: String,
+      sequenceNr: Long,
+      message: Array[Byte],
+      metadata: Metadata
+  ): Try[PersistentRepr] =
+    serialization.deserialize(message, metadata.serId, metadata.serManifest.getOrElse("")).map { e =>
+      // Through PersistentRepr's public factory, as 0.9.x did: PersistentImpl is internal to Pekko, which this plugin
+      // only declares as a provided dependency, so its constructor could change under the plugin in a later release
+      PersistentRepr(
+        e,
+        sequenceNr,
+        persistenceId,
+        metadata.eventManifest.getOrElse(""),
+        // not used, marked as deprecated (https://github.com/akka/akka/issues/27278)
+        deleted = false,
+        // not used, marked as deprecated (https://github.com/akka/akka/issues/27278)
+        sender = null,
+        metadata.writerUuid
+      ).withTimestamp(metadata.timestamp)
+    }
 }
 
 object ByteArrayJournalSerializer {
@@ -99,5 +144,10 @@ object ByteArrayJournalSerializer {
       Decoder.forProduct5("sid", "sm", "em", "wid", "t")(Metadata.apply).or {
         Decoder.forProduct5("serId", "serManifest", "eventManifest", "writerUuid", "timestamp")(Metadata.apply)
       }
+
+    /** The metadata in the text of a `metadata` column (null for a SQL NULL), decoded by [[decoder]]. */
+    def fromText(text: String): Try[Metadata] =
+      if (text eq null) Failure(new IllegalArgumentException("The metadata of the event is NULL"))
+      else io.circe.parser.decode[Metadata](text).toTry
   }
 }

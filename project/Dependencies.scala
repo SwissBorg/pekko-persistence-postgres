@@ -1,9 +1,7 @@
 import sbt.*
 
 object Dependencies {
-  val Scala213 = "2.13.18"
   val Scala3 = "3.9.0"
-  val ScalaVersions = Seq(Scala213, Scala3)
 
   object Libraries {
     object Pekko {
@@ -19,32 +17,34 @@ object Dependencies {
     object Misc {
       private val ScaffeineVersion = "5.3.0"
       private val LogbackVersion = "1.6.8"
-      private val PostgresqlVersion = "42.7.15"
       private val ScalaTestVersion = "3.2.20"
 
       def scaffeine = "com.github.blemale" %% "scaffeine" % ScaffeineVersion
       def logback = "ch.qos.logback" % "logback-classic" % LogbackVersion
       def scalatest = "org.scalatest" %% "scalatest" % ScalaTestVersion
-      def postgresql = "org.postgresql" % "postgresql" % PostgresqlVersion
     }
 
-    object Slick {
-      private val SlickVersion = "3.6.1"
-      private val SlickPgVersion = "0.23.1"
+    // The database layer: plain JDBC on the PostgreSQL driver (which the plugin uses directly: jsonb as PGobject,
+    // int[] parameters, the driver's statements and result sets under the pool's proxies), HikariCP for the pool the
+    // default provider creates, circe for the jsonb metadata column.
+    object Database {
+      private val PostgresqlVersion = "42.7.15"
+      private val HikariCPVersion = "7.1.0"
+      private val CirceVersion = "0.14.17"
 
-      def slick = "com.typesafe.slick" %% "slick" % SlickVersion
-      def slickHikariCP = "com.typesafe.slick" %% "slick-hikaricp" % SlickVersion
-      def slickPg = "com.github.tminglei" %% "slick-pg" % SlickPgVersion
-      def slickPgCirce = "com.github.tminglei" %% "slick-pg_circe-json" % SlickPgVersion
+      def postgresql = "org.postgresql" % "postgresql" % PostgresqlVersion
+      def hikariCP = "com.zaxxer" % "HikariCP" % HikariCPVersion
+      def circeCore = "io.circe" %% "circe-core" % CirceVersion
+      def circeParser = "io.circe" %% "circe-parser" % CirceVersion
     }
 
     val core: Seq[ModuleID] = Seq(
       Pekko.persistence % Provided,
       Misc.scaffeine,
-      Slick.slick,
-      Slick.slickHikariCP,
-      Slick.slickPg,
-      Slick.slickPgCirce
+      Database.postgresql,
+      Database.hikariCP,
+      Database.circeCore,
+      Database.circeParser
     )
 
     val testing: Seq[ModuleID] = Seq(
@@ -53,7 +53,6 @@ object Dependencies {
       Pekko.testkit % Test,
       Pekko.streamTestkit % Test,
       Misc.logback % Test,
-      Misc.postgresql % Test,
       Misc.scalatest % Test
     )
   }

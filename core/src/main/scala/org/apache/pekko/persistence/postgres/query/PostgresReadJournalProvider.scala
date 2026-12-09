@@ -11,9 +11,12 @@ import org.apache.pekko.persistence.query.ReadJournalProvider
 
 class PostgresReadJournalProvider(system: ExtendedActorSystem, config: Config, configPath: String)
     extends ReadJournalProvider {
-  override def scaladslReadJournal(): scaladsl.PostgresReadJournal =
-    new scaladsl.PostgresReadJournal(config, configPath)(system)
 
-  override def javadslReadJournal(): javadsl.PostgresReadJournal =
-    new javadsl.PostgresReadJournal(scaladslReadJournal())
+  // Pekko asks for both APIs when it loads the plugin: the Java one wraps the Scala one, so that the plugin opens one
+  // database and runs one journal sequence actor
+  private lazy val readJournal = new scaladsl.PostgresReadJournal(config, configPath)(system)
+
+  override def scaladslReadJournal(): scaladsl.PostgresReadJournal = readJournal
+
+  override def javadslReadJournal(): javadsl.PostgresReadJournal = new javadsl.PostgresReadJournal(readJournal)
 }

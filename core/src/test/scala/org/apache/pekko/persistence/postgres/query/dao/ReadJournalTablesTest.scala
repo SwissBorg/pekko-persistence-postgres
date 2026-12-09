@@ -6,39 +6,36 @@
 package org.apache.pekko.persistence.postgres.query.dao
 
 import org.apache.pekko.persistence.postgres.TablesTestSpec
-import org.apache.pekko.persistence.postgres.journal.dao.{
-  FlatJournalTable,
-  NestedPartitionsJournalTable,
-  PartitionedJournalTable
-}
 
+/** The read journal's statements name the journal table and its columns as configured, for every journal layout (the
+  * plain, partitioned and nested partitions layouts share the read journal's queries).
+  */
 class ReadJournalTablesTest extends TablesTestSpec {
   val readJournalTableConfiguration = readJournalConfig.journalTableConfiguration
+  private val queries = new ReadJournalQueries(readJournalTableConfiguration, includeDeleted = true)
+  private def quoted(name: String): String = "\"" + name + "\""
 
-  for {
-    (journalName, journalTable) <- List(
-      ("FlatJournalTable", FlatJournalTable(readJournalTableConfiguration)),
-      ("PartitionedJournalTable", PartitionedJournalTable(readJournalTableConfiguration)),
-      ("NestedPartitionsJournalTable", NestedPartitionsJournalTable(readJournalTableConfiguration))
-    )
-  } {
-    s"Read $journalName" should "be configured with a schema name" in {
-      journalTable.baseTableRow.schemaName shouldBe readJournalTableConfiguration.schemaName
-    }
+  "Read journal queries" should "be configured without a schema name when it is empty" in {
+    readJournalTableConfiguration.schemaName shouldBe None
+    queries.maxOrdering should endWith(s"from ${quoted(readJournalTableConfiguration.tableName)}")
+  }
 
-    it should "be configured with a table name" in {
-      journalTable.baseTableRow.tableName shouldBe readJournalTableConfiguration.tableName
-    }
+  it should "be configured with a table name" in {
+    val table = quoted(readJournalTableConfiguration.tableName)
+    List(
+      queries.allPersistenceIdsDistinct,
+      queries.messagesQuery,
+      queries.messagesMinOrderingBoundedQuery,
+      queries.eventsByTag,
+      queries.orderingByOrdering,
+      queries.maxOrdering
+    ).foreach(_ should include(s"from $table"))
+  }
 
-    it should "be configured with column names" in {
-      val colName = toColumnName(readJournalTableConfiguration.tableName)(_)
-      journalTable.baseTableRow.persistenceId.toString shouldBe colName(
-        readJournalTableConfiguration.columnNames.persistenceId
-      )
-      journalTable.baseTableRow.sequenceNumber.toString shouldBe colName(
-        readJournalTableConfiguration.columnNames.sequenceNumber
-      )
-      journalTable.baseTableRow.tags.toString shouldBe colName(readJournalTableConfiguration.columnNames.tags)
-    }
+  it should "be configured with column names" in {
+    val names = readJournalTableConfiguration.columnNames
+    queries.messagesQuery should include(s"where ${quoted(names.persistenceId)} = ?")
+    queries.messagesQuery should include(s"order by ${quoted(names.sequenceNumber)}")
+    queries.eventsByTag should include(s"${quoted(names.tags)} @> ?")
   }
 }

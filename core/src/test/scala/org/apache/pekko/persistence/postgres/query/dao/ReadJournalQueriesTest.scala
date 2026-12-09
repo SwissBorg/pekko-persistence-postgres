@@ -1,60 +1,102 @@
 package org.apache.pekko.persistence.postgres.query.dao
 
-import org.apache.pekko.persistence.postgres.journal.dao.FlatJournalTable
-import org.apache.pekko.persistence.postgres.util.BaseQueryTest
+import com.typesafe.config.ConfigFactory
+import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
 
-class ReadJournalQueriesTest extends BaseQueryTest {
+object ReadJournalQueriesTest {
 
-  it should "create SQL query for allPersistenceIdsDistinct" in withReadJournalQueries { queries =>
-    queries.allPersistenceIdsDistinct(23L) shouldBeSQL """select distinct "persistence_id" from "journal" limit ?"""
+  /** The read journal configuration of the tests, with `overrides` (HOCON relative to `postgres-read-journal`). */
+  def readJournalConfig(overrides: String = ""): ReadJournalConfig =
+    new ReadJournalConfig(
+      ConfigFactory
+        .parseString(overrides)
+        .withFallback(ConfigFactory.load("plain-application.conf").getConfig("postgres-read-journal"))
+    )
+}
+
+class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
+  import ReadJournalQueriesTest.readJournalConfig
+
+  private val rowColumns =
+    """"ordering", "deleted", "persistence_id", "sequence_number", "message", "tags", "metadata""""
+
+  private def queries(includeDeleted: Boolean = true, overrides: String = ""): ReadJournalQueries = {
+    val config = readJournalConfig(overrides)
+    new ReadJournalQueries(config.journalTableConfiguration, includeDeleted)
   }
 
-  it should "create SQL query for messagesQuery" in withReadJournalQueries { queries =>
-    queries.messagesQuery(
-      "p1",
-      1L,
-      4L,
-      5L
-    ) shouldBeSQL """select "ordering", "deleted", "persistence_id", "sequence_number", "message", "tags", "metadata" from "journal" where (("persistence_id" = ?) and ("sequence_number" >= ?)) and ("sequence_number" <= ?) order by "sequence_number" limit ?"""
+  it should "create SQL query for allPersistenceIdsDistinct" in {
+    queries().allPersistenceIdsDistinct shouldBe """select distinct "persistence_id" from "journal" limit ?"""
   }
 
-  it should "create SQL query for messagesMinOrderingBoundedQuery" in withReadJournalQueries { queries =>
-    queries.messagesMinOrderingBoundedQuery(
-      "aaa",
-      1L,
-      4L,
-      5L,
-      1L
-    ) shouldBeSQL """select "ordering", "deleted", "persistence_id", "sequence_number", "message", "tags", "metadata" from "journal" where ((("persistence_id" = ?) and ("sequence_number" >= ?)) and ("sequence_number" <= ?)) and ("ordering" >= ?) order by "sequence_number" limit ?"""
+  it should "create SQL query for messagesQuery" in {
+    queries().messagesQuery shouldBe
+      s"""select $rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? order by "sequence_number" limit ?"""
   }
 
-  it should "create SQL query for eventsByTag" in withReadJournalQueries { queries =>
-    queries.eventsByTag(
-      List(11),
-      23L,
-      25L
-    ) shouldBeSQL """select "ordering", "deleted", "persistence_id", "sequence_number", "message", "tags", "metadata" from "journal" where ("tags" @> ?) and (("ordering" > ?) and ("ordering" <= ?)) order by "ordering""""
+  it should "create SQL query for messagesMinOrderingBoundedQuery" in {
+    queries().messagesMinOrderingBoundedQuery shouldBe
+      s"""select $rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? order by "sequence_number" limit ?"""
   }
 
-  it should "create SQL query for journalSequenceQuery" in withReadJournalQueries { queries =>
-    queries.orderingByOrdering(
-      11L,
-      23L
-    ) shouldBeSQL """select "ordering" from "journal" where "ordering" > ? order by "ordering" limit ?"""
+  it should "create SQL query for eventsByTag" in {
+    queries().eventsByTag shouldBe
+      // the ordering window in parentheses, as 0.9.x (Slick) wrote it: the statement keeps its pganalyze fingerprint
+      s"""select $rowColumns from "journal" where "tags" @> ? and ("ordering" > ? and "ordering" <= ?) order by "ordering""""
   }
 
-  it should "create SQL query for maxJournalSequenceQuery" in withReadJournalQueries { queries =>
-    queries.maxOrdering shouldBeSQL """select max("ordering") from "journal""""
+  it should "create SQL query for journalSequenceQuery" in {
+    queries().orderingByOrdering shouldBe
+      """select "ordering" from "journal" where "ordering" > ? order by "ordering" limit ?"""
   }
 
-  private def withReadJournalQueries(f: ReadJournalQueries => Unit): Unit = {
-    withActorSystem { implicit system =>
-      f(
-        new ReadJournalQueries(
-          FlatJournalTable(readJournalConfig.journalTableConfiguration),
-          readJournalConfig.includeDeleted
-        )
-      )
-    }
+  it should "create SQL query for maxJournalSequenceQuery" in {
+    queries().maxOrdering shouldBe """select max("ordering") from "journal""""
+  }
+
+  it should "leave the logically deleted events out of the queries of events and persistence ids when they are excluded" in {
+    val q = queries(includeDeleted = false)
+    q.allPersistenceIdsDistinct shouldBe
+      """select distinct "persistence_id" from "journal" where "deleted" = false limit ?"""
+    q.messagesQuery shouldBe
+      s"""select $rowColumns from "journal" where "deleted" = false and "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? order by "sequence_number" limit ?"""
+    q.messagesMinOrderingBoundedQuery shouldBe
+      s"""select $rowColumns from "journal" where "deleted" = false and "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? order by "sequence_number" limit ?"""
+    q.eventsByTag shouldBe
+      s"""select $rowColumns from "journal" where "deleted" = false and "tags" @> ? and ("ordering" > ? and "ordering" <= ?) order by "ordering""""
+    // The journal sequence covers every row
+    q.orderingByOrdering shouldBe
+      """select "ordering" from "journal" where "ordering" > ? order by "ordering" limit ?"""
+    q.maxOrdering shouldBe """select max("ordering") from "journal""""
+  }
+
+  it should "use the configured schema, table and column names, quoted" in {
+    val q = queries(overrides = """
+        |tables.journal {
+        |  schemaName = "my_schema"
+        |  tableName = "my_journal"
+        |  columnNames {
+        |    ordering = "ord"
+        |    deleted = "del"
+        |    persistenceId = "pid"
+        |    sequenceNumber = "seq_nr"
+        |    tags = "my_tags"
+        |    message = "msg"
+        |    metadata = "meta"
+        |  }
+        |}""".stripMargin)
+    val columns = """"ord", "del", "pid", "seq_nr", "msg", "my_tags", "meta""""
+    q.allPersistenceIdsDistinct shouldBe """select distinct "pid" from "my_schema"."my_journal" limit ?"""
+    q.messagesQuery shouldBe
+      s"""select $columns from "my_schema"."my_journal" where "pid" = ? and "seq_nr" >= ? and "seq_nr" <= ? order by "seq_nr" limit ?"""
+    q.messagesMinOrderingBoundedQuery shouldBe
+      s"""select $columns from "my_schema"."my_journal" where "pid" = ? and "seq_nr" >= ? and "seq_nr" <= ? and "ord" >= ? order by "seq_nr" limit ?"""
+    q.eventsByTag shouldBe
+      s"""select $columns from "my_schema"."my_journal" where "my_tags" @> ? and ("ord" > ? and "ord" <= ?) order by "ord""""
+    q.orderingByOrdering shouldBe
+      """select "ord" from "my_schema"."my_journal" where "ord" > ? order by "ord" limit ?"""
+    q.maxOrdering shouldBe """select max("ord") from "my_schema"."my_journal""""
   }
 }

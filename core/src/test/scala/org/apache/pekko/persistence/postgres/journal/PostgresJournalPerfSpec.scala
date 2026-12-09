@@ -11,8 +11,7 @@ import org.apache.pekko.persistence.CapabilityFlag
 import org.apache.pekko.persistence.journal.JournalPerfSpec
 import org.apache.pekko.persistence.journal.JournalPerfSpec.{BenchActor, Cmd, ResetCounter}
 import org.apache.pekko.persistence.postgres.config.*
-import org.apache.pekko.persistence.postgres.db.SlickExtension
-import org.apache.pekko.persistence.postgres.util.{ClasspathResources, DropCreate}
+import org.apache.pekko.persistence.postgres.util.DropCreate
 import org.apache.pekko.persistence.postgres.util.Schema.*
 import org.apache.pekko.testkit.TestProbe
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
@@ -26,7 +25,6 @@ abstract class PostgresJournalPerfSpec(config: String, schemaType: SchemaType)
     with BeforeAndAfterAll
     with BeforeAndAfterEach
     with ScalaFutures
-    with ClasspathResources
     with DropCreate {
   override protected def supportsRejectingNonSerializableObjects: CapabilityFlag = true
 
@@ -44,16 +42,9 @@ abstract class PostgresJournalPerfSpec(config: String, schemaType: SchemaType)
 
   lazy val journalConfig = new JournalConfig(cfg)
 
-  lazy val db = SlickExtension(system).database(cfg).database
-
   override def beforeAll(): Unit = {
     dropCreate(schemaType)
     super.beforeAll()
-  }
-
-  override def afterAll(): Unit = {
-    db.close()
-    super.afterAll()
   }
 
   def actorCount = 100
