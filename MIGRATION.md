@@ -160,7 +160,7 @@ What to check:
 
 - Size `maxConnections` for your load as before. By default the lanes are a quarter of the pool (2 to 4) and the
   readers up to 8, and they borrow connections as they need them. Nothing else borrows from the plugin's pool. When
-  lanes plus readers can exceed the pool (2 lanes and 8 readers on a pool of 2, say), a warning is logged once they
+  lanes plus readers can exceed the pool (1 lane and 8 readers on a pool of 2, say), a warning is logged once they
   start: beyond the pool they wait for a connection up to `connectionTimeout`, a writer lane's batch included, so set
   `writer-lanes` and `reader-threads` to fit a small pool.
 - Services where the latency of a persist after an idle period matters more than the connections held:
@@ -202,7 +202,9 @@ What to check:
   The persistence id, which the DDL takes as a partition bound and cannot take as a parameter, is written as an
   escaped literal: 0.9.x wrote it as is, so a quote in a persistence id broke the DDL or ran SQL of its choosing. A
   persistence id whose partitions cannot be created fails alone; the other persistence ids of the batch are written
-  (0.9.x failed the whole batch).
+  (0.9.x failed the whole batch). After a statement timeout on partition DDL (DDL waiting on a lock of the journal),
+  the other persistence ids of the batch that need partitions fail with it, without waiting again, and those whose
+  partitions exist are written.
 - Partitioned and nested partitions layouts: the partition DDL writes its identifiers unquoted, as 0.9.x did, but each
   one must now be a plain ASCII identifier, `[A-Za-z_][A-Za-z0-9_$]*` (0.9.x wrote them unchecked, so a name from the
   configuration could change the statement). The names checked are the journal's `schemaName` and `tableName`, the
@@ -399,8 +401,8 @@ API changes for code extending the plugin's DAOs:
   `JournalStatements` classes hold `Sql` values (an `Sql` is a `String` for its readers).
 - Added, with default implementations: `TagIdResolver.cachedIdsFor` and
   `PersistentReprSerializer.serializeSynchronously` (the synchronous write path when every tag id is cached), and
-  `LaneJob.isCompleted` (false by default: a custom job that overrides it keeps a batch whose writer throws after
-  completing every job out of the lane's failed batches).
+  `LaneJob.hasSucceeded` (false by default: a custom job that overrides it keeps a batch whose writer throws after
+  every job succeeded out of the lane's failed batches).
 - Added: `JournalDaoWithReplay` (`replayMessages`),
   `BaseByteArrayJournalDao.statements` (`JournalStatements`) and the protected `minOrderingFromMetadata` and
   `deserializeReplayed`, `ByteArrayJournalSerializer.deserializeReplayed`, `Metadata.fromText`. The classes the

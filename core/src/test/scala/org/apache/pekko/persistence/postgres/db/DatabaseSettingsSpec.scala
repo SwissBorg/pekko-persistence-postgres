@@ -192,6 +192,18 @@ class DatabaseSettingsSpec extends SimpleSpec {
     DatabaseSettings(ConfigFactory.empty).transactionIsolation shouldBe None
   }
 
+  it should "pass HikariCP every isolation level it accepts, prefixed or numeric, in any case" in {
+    def level(value: String): Int = {
+      val name =
+        DatabaseSettings(ConfigFactory.parseString(s"db.transactionIsolation = \"$value\"")).transactionIsolation
+      com.zaxxer.hikari.util.UtilityElf.getTransactionIsolation(name.get)
+    }
+    val readCommitted = java.sql.Connection.TRANSACTION_READ_COMMITTED
+    // the level as Slick took it, HikariCP's own name in any case, and its numeric value
+    List("READ_COMMITTED", "read_committed", "TRANSACTION_READ_COMMITTED", "transaction_read_committed", "2")
+      .foreach(value => withClue(value)(level(value) shouldBe readCommitted))
+  }
+
   it should "default the plugin threads settings" in {
     val settings = DatabaseSettings(ConfigFactory.empty)
     settings.writerLanes shouldBe None

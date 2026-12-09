@@ -26,7 +26,7 @@ final private[dao] class JournalWriteJob(
 
   override def fail(cause: Throwable): Unit = promise.tryFailure(cause)
 
-  override def isCompleted: Boolean = promise.isCompleted
+  override def hasSucceeded: Boolean = promise.future.value.exists(_.isSuccess)
 }
 
 /** Writes the batches of journal rows of the plain layout: one INSERT, in auto-commit mode. */

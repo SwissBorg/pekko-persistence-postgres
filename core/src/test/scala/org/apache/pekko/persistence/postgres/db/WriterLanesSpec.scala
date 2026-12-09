@@ -51,7 +51,7 @@ object WriterLanesSpec {
     override val weight: Int = seqs.size
     override def succeed(): Unit = promise.trySuccess(())
     override def fail(cause: Throwable): Unit = promise.tryFailure(cause)
-    override def isCompleted: Boolean = promise.isCompleted
+    override def hasSucceeded: Boolean = promise.future.value.exists(_.isSuccess)
     def future: Future[Unit] = promise.future
   }
 
@@ -226,9 +226,14 @@ class WriterLanesSpec extends SimpleSpec {
       val slowWriter = new TestWriter(maxBatchWeight = 100) {
         override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
           val st = connection.createStatement()
-          try st.execute("set statement_timeout = '200ms'")
-          finally st.close()
-          super.write(connection, jobs)
+          try {
+            st.execute("set statement_timeout = '200ms'")
+            super.write(connection, jobs)
+          } finally {
+            // scoped to this batch: the next writes on the connection run without it
+            st.execute("set statement_timeout = 0")
+            st.close()
+          }
         }
       }
       val slow = new TestJob("pid-timeout", Seq(2L), slowWriter, sleepMillis = 2000)
@@ -503,6 +508,22 @@ class WriterLanesSpec extends SimpleSpec {
       job.future.futureValue
       eventually(lanes.stats(0).batches shouldBe 1L)
       lanes.stats(0).failedBatches shouldBe 0L
+    }
+  }
+
+  it should "count as failed a batch whose writer fails its jobs itself, then throws" in {
+    withLanes(simple(), lanes = 1) { lanes =>
+      val writer = new TestWriter(maxBatchWeight = 100) {
+        override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
+          jobs.foreach(_.fail(new SQLException("its partitions", "42P01")))
+          throw new SQLException("then the batch", "57014")
+        }
+      }
+      val job = new TestJob("pid", Seq(1L), writer)
+      lanes.submit("pid", job)
+      job.future.failed.futureValue shouldBe a[SQLException]
+      eventually(lanes.stats(0).batches shouldBe 1L)
+      lanes.stats(0).failedBatches shouldBe 1L
     }
   }
 

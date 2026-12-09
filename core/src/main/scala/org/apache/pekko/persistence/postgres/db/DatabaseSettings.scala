@@ -81,11 +81,15 @@ final class DatabaseSettings private (
   val catalog: Option[String] = string("catalog")
   val schema: Option[String] = string("schema")
   val transactionIsolation: Option[String] = first { block =>
-    // Either name takes the level with or without HikariCP's prefix: Slick added it to both
-    // (`isolation = READ_COMMITTED`, `transactionIsolation = REPEATABLE_READ`)
+    // Either name takes the level with or without HikariCP's prefix, as Slick took the level without it under both
+    // (`isolation = READ_COMMITTED`, `transactionIsolation = REPEATABLE_READ`). HikariCP itself also takes the
+    // prefixed name in any case and a numeric level (`2`): those are passed as they are
     stringIn(block, "transactionIsolation")
       .orElse(stringIn(block, "isolation"))
-      .map(level => if (level.startsWith("TRANSACTION_")) level else s"TRANSACTION_$level")
+      .map { level =>
+        if (level.toUpperCase(java.util.Locale.ROOT).startsWith("TRANSACTION_") || level.forall(_.isDigit)) level
+        else s"TRANSACTION_$level"
+      }
   }
   val readOnly: Option[Boolean] = boolean("readOnly")
   val registerMbeans: Option[Boolean] = boolean("registerMbeans")
