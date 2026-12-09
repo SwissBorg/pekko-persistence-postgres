@@ -59,18 +59,25 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
     * whose partitions cannot be created fails and is left out of the jobs returned. A failure of the connection itself
     * is thrown instead: the lane then fails the whole batch and replaces the connection, rather than keep failing the
     * writes of new persistence ids on a dead one.
+    *
+    * After a statement timeout or cancel (DDL waiting on a lock of the journal, typically), the jobs after it that need
+    * partitions too fail with it without trying, rather than wait as long again each; the jobs whose partitions are
+    * known to exist are kept and written, on the same connection.
     */
   def attach(
       connection: Connection,
       jobs: scala.collection.IndexedSeq[JournalWriteJob]
   ): scala.collection.IndexedSeq[JournalWriteJob] = {
     var failed: List[JournalWriteJob] = Nil
+    // The first statement timeout or cancel of the batch, if any
+    var canceled: Throwable = null
     var i = 0
     while (i < jobs.length) {
       val job = jobs(i)
-      try attachRows(connection, job.rows)
+      try attachRows(connection, job.rows, canceled)
       catch {
         case NonFatal(e) if !DbErrors.isConnectionFailure(e) =>
+          if ((canceled eq null) && DbErrors.isQueryCanceled(e)) canceled = e
           job.fail(e)
           failed = job :: failed
       }
@@ -79,7 +86,12 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
     if (failed.isEmpty) jobs else jobs.filterNot(job => failed.exists(_ eq job))
   }
 
-  private def attachRows(connection: Connection, rows: scala.collection.immutable.Seq[JournalRow]): Unit = {
+  // With `canceled`, partitions to create are not created: `canceled` is thrown instead
+  private def attachRows(
+      connection: Connection,
+      rows: scala.collection.immutable.Seq[JournalRow],
+      canceled: Throwable
+  ): Unit = {
     val first = rows.head
     if (rows.forall(_.persistenceId == first.persistenceId)) {
       var minSeqNr = first.sequenceNumber
@@ -88,11 +100,11 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
         if (row.sequenceNumber < minSeqNr) minSeqNr = row.sequenceNumber
         if (row.sequenceNumber > maxSeqNr) maxSeqNr = row.sequenceNumber
       }
-      attachPersistenceId(connection, first.persistenceId, minSeqNr, maxSeqNr)
+      attachPersistenceId(connection, first.persistenceId, minSeqNr, maxSeqNr, canceled)
     } else
       rows.groupBy(_.persistenceId).foreach { case (persistenceId, pidRows) =>
         val seqNrs = pidRows.map(_.sequenceNumber)
-        attachPersistenceId(connection, persistenceId, seqNrs.min, seqNrs.max)
+        attachPersistenceId(connection, persistenceId, seqNrs.min, seqNrs.max, canceled)
       }
   }
 
@@ -100,7 +112,8 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
       connection: Connection,
       persistenceId: String,
       minSeqNr: Long,
-      maxSeqNr: Long
+      maxSeqNr: Long,
+      canceled: Throwable
   ): Unit = {
     val existing = createdPartitions.getOrDefault(persistenceId, Nil)
     var missing: List[Long] = Nil
@@ -110,6 +123,7 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
       partition -= 1
     }
     if (missing.nonEmpty) {
+      if (canceled ne null) throw canceled
       logger.debug(s"Adding missing journal partition for persistenceId = '$persistenceId'...")
       createPartitions(connection, persistenceId, missing)
       createdPartitions.put(persistenceId, existing ::: missing)
@@ -136,10 +150,11 @@ final private[dao] class NestedPartitions(journalConfig: JournalConfig, logger: 
     }
     val statement = connection.createStatement()
     try {
-      // All of them in one round trip; if any fails (another writer created one at the same time), one by one
+      // All of them in one round trip; if any fails (another writer created one at the same time), one by one. Not
+      // after a connection failure or a statement timeout: the statements one by one would fail, or wait, as long again
       try Jdbc.executeText(statement, Sql.join(persistenceIdPartition :: sequenceNumberPartitions.map(_._1), ";\n"))
       catch {
-        case NonFatal(_) =>
+        case NonFatal(e) if !DbErrors.isConnectionFailure(e) && !DbErrors.isQueryCanceled(e) =>
           executePartitionDdl(statement, persistenceIdPartition, s"persistenceId = '$persistenceId'")
           sequenceNumberPartitions.foreach { case (ddl, details) => executePartitionDdl(statement, ddl, details) }
       }

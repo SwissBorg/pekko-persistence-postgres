@@ -62,8 +62,9 @@ postgres-read-journal.db = ${my-database}
 0.9.x read these settings from `slick.db`: as a configuration fallback, a key missing from `db` is still read
 from the legacy `slick.db` block, so those configurations keep working.
 
-The plugin runs every statement synchronously with plain JDBC on threads it owns, each keeping a connection of the
-pool: the journal's writer lanes, which insert the writes queued on them in one multi-row INSERT per round trip, and
+The plugin runs every statement synchronously with plain JDBC on threads it owns, which borrow a connection of the
+pool for each operation (or keep one, with `db.pin-connections = on`): the journal's writer lanes, which insert the
+writes queued on them in one multi-row INSERT per round trip, and
 reader threads for everything else. See
 [Connections and threads](https://swissborg.github.io/pekko-persistence-postgres/deadlocks).
 

@@ -46,6 +46,11 @@ abstract class LaneJob {
   /** Fails the job, unless it is already completed. */
   def fail(cause: Throwable): Unit
 
+  /** Whether the job succeeded: a batch that throws once all its jobs succeeded (work a writer does after the write)
+    * does not count as failed. False by default, which counts every batch that throws as failed.
+    */
+  def hasSucceeded: Boolean = false
+
   // When the job was queued (System.nanoTime), for the lane's queue wait: written before the queue hands it to the lane
   private[db] var queuedAt: Long = 0L
 }
@@ -229,7 +234,8 @@ final class WriterLanes private[db] (
         pinned.afterUse(now)
       } catch {
         case t: Throwable =>
-          failed = true
+          // The batch failed unless every job of it succeeded: a writer may throw after the write, once they all did
+          failed = !batch.forall(_.hasSucceeded)
           // Fatal errors included: a job left uncompleted would leave its persistent actor waiting forever
           batch.foreach(_.fail(t))
           if (pinned.isPinned) {

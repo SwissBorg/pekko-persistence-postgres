@@ -38,9 +38,9 @@ it is healthy with `db.pin-connections = on` (see [Pinned connections](#pinned-c
 - `postgres-journal.bufferSize` bounds the writes queued on one lane: beyond it, a write fails at once.
 - On an `SQLException`, every write of the batch fails (a journal write failure: the plugin never retries a write whose
   outcome is unknown). The lane replaces its connection when the failure may have left it unusable: an `SQLException`
-  of SQL state class 08 (connection exception) or 57 (operator intervention: a statement timeout, a cancel, a server
-  shutting down), one without SQL state, a fatal error, or a connection no longer in auto-commit mode. A statement
-  that failed on its own (a unique violation, say) leaves the connection in use.
+  of SQL state class 08 (connection exception) or 57 (operator intervention: a server shutting down, a backend
+  terminated), one without SQL state, a fatal error, or a connection no longer in auto-commit mode. A statement that
+  failed on its own (a unique violation, or a statement timeout or cancel, 57014) leaves the connection in use.
 - By default a lane waits for the outcome of its INSERT, as 0.9.x did: a dead socket (a dropped NAT entry, a host gone
   without a reset) is detected by TCP keepalive or by the driver, the AWS JDBC wrapper's failure detection for
   instance. `db.writer-network-timeout` makes the lane give up after that long instead (the driver's network timeout
@@ -68,8 +68,8 @@ snapshot store started first), the readers above the new limit stop as soon as t
   a persistence id without a row takes two statements.
 - A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
   recovery, say), it runs on that same reader, on the same connection, with no extra hand-off.
-- A reader replaces its connection on the same failures as a lane (class 08 or 57, no SQL state, a fatal error, a
-  connection left out of auto-commit mode); after any other `SQLException` it keeps it.
+- A reader replaces its connection on the same failures as a lane (class 08 or 57 but 57014, no SQL state, a fatal
+  error, a connection left out of auto-commit mode); after any other `SQLException` it keeps it.
 - At most `db.queueSize` reads (10000) wait for a reader; beyond that a read fails at once.
 
 ## Pinned connections

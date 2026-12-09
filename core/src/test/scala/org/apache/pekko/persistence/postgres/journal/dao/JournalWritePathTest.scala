@@ -200,6 +200,40 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
     a[java.sql.SQLException] should be thrownBy partitions.attach(closed, Vector(missing))
   }
 
+  it should "after a timed-out partition DDL, fail the jobs needing partitions without waiting again, and keep the others" in {
+    val partitions = new NestedPartitions(journalConfig, org.slf4j.LoggerFactory.getLogger(getClass))
+    val a = job(s"timeout-a-${UUID.randomUUID()}", Seq(1L))
+    val known = job(s"timeout-known-${UUID.randomUUID()}", Seq(1L))
+    val b = job(s"timeout-b-${UUID.randomUUID()}", Seq(1L))
+    // the partitions of `known` exist already
+    TestDataSources.withConnection(connection => partitions.attach(connection, Vector(known)) shouldBe Vector(known))
+    TestDataSources.withConnection { locker =>
+      locker.setAutoCommit(false)
+      val lock = locker.createStatement()
+      try {
+        // the journal held, as by a long transaction: creating a partition of it waits, until its statement_timeout
+        lock.execute("lock table only journal in access exclusive mode")
+        TestDataSources.withConnection { connection =>
+          Jdbc.execute(connection, Sql.unsafe("set statement_timeout = '300ms'"))(Jdbc.NoParameters)
+          partitions.attach(connection, Vector(a, known, b)) shouldBe Vector(known)
+          val timedOut = a.future.failed.futureValue.asInstanceOf[java.sql.SQLException]
+          timedOut.getSQLState shouldBe "57014"
+          // b failed with a's timeout, without running DDL of its own (which would have waited as long again)
+          b.future.failed.futureValue should be theSameInstanceAs timedOut
+          known.future.isCompleted shouldBe false
+          locker.rollback()
+          Jdbc.execute(connection, Sql.unsafe("set statement_timeout = 0"))(Jdbc.NoParameters)
+          // the connection is still usable: once the journal is free, the partitions are created
+          val again = Vector(job(a.rows.head.persistenceId, Seq(1L)), job(b.rows.head.persistenceId, Seq(1L)))
+          partitions.attach(connection, again) shouldBe again
+        }
+      } finally {
+        lock.close()
+        locker.rollback()
+      }
+    }
+  }
+
   it should "make the lane replace a connection that failed while creating partitions" in {
     // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
     // connection, and every write of a new persistence id on that lane failed on it (with pinned connections: a

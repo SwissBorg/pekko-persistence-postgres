@@ -42,13 +42,18 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
   private lazy val readers: ReaderPool = database.readers
 
-  // For the highest sequence number of a persistence id: the journal's own statements, so the same texts (and pganalyze
-  // series) as its recoveries
+  /** Whether the journal metadata row is read with a statement of its own, before the journal: the partitioned layout
+    * does this with `use-journal-metadata`, as its recoveries do, since a statement reading both locks every partition
+    * (see [[JournalStatements.highestSequenceNr]]).
+    */
+  protected def readsJournalMetadataApart: Boolean = false
+
+  // For the highest sequence number of a persistence id: the statements the journal of this layout runs for it
   private lazy val journalStatements = new JournalStatements(
     readJournalConfig.journalTableConfiguration,
     readJournalConfig.journalMetadataTableConfiguration,
     readJournalConfig.useJournalMetadata,
-    minOrderingFromMetadata = false
+    minOrderingFromMetadata = readsJournalMetadataApart
   )
 
   override def allPersistenceIdsSource(max: Long): Source[String, NotUsed] =
@@ -251,9 +256,13 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   override def lastSequenceNumber(persistenceId: String): Future[Option[Long]] =
     readers.run { connection =>
       // Sequence numbers start at 1: 0 means the journal knows no event of the persistence id
-      val highest = journalStatements.highestSequenceNr(connection, persistenceId)
+      val highest = highestSequenceNr(connection, persistenceId)
       if (highest > 0L) Some(highest) else None
     }
+
+  /** The highest sequence number of a persistence id, 0 without events. */
+  private[dao] def highestSequenceNr(connection: Connection, persistenceId: String): Long =
+    journalStatements.highestSequenceNr(connection, persistenceId)
 
   override def maxJournalSequence(): Future[Long] =
     readers.run { connection =>

@@ -29,7 +29,7 @@ For a maven project add:
 ```
 to your `pom.xml`. From 0.10.0 the plugin is published for Scala 3 only: Scala 2.13 applications stay on 0.9.0.
 
-> :warning: Since Pekko [does not allow mixed versions](https://nightlies.apache.org/pekko/docs/pekko/1.0.2/docs/common/binary-compatibility-rules.html#mixed-versioning-is-not-allowed) in a project, Pekko dependencies are marked a `Provided`. This means that your application `libraryDependencies` needs to directly include Pekko as a dependency. The minimal supported Pekko version is 1.0.0.  
+> :warning: Since Pekko [does not allow mixed versions](https://nightlies.apache.org/pekko/docs/pekko/1.0.2/docs/common/binary-compatibility-rules.html#mixed-versioning-is-not-allowed) in a project, Pekko dependencies are marked a `Provided`. This means that your application `libraryDependencies` needs to directly include Pekko as a dependency. The minimal supported Pekko version is 1.2.0 (the read journal implements `CurrentLastSequenceNumberByPersistenceIdQuery`, added in Pekko 1.2.0).  
 
 
 ## Source code
