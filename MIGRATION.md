@@ -37,7 +37,7 @@ The plugin is built and published for Scala 3 only (`pekko-persistence-postgres_
 Removed: `slick`, `slick-hikaricp`, `slick-pg`, `slick-pg_circe-json`. An application that used Slick through the
 plugin's dependencies must now depend on it directly.
 
-Added: the PostgreSQL JDBC driver `postgresql` 42.7.14, `HikariCP` 7.1.0, `circe-core` and `circe-parser` 0.14.17 (the
+Added: the PostgreSQL JDBC driver `postgresql` 42.7.15, `HikariCP` 7.1.0, `circe-core` and `circe-parser` 0.14.17 (the
 driver and circe were previously pulled in through slick-pg). The plugin runs its SQL with plain JDBC and needs no
 other library to do it.
 

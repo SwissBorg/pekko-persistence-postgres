@@ -16,7 +16,7 @@ object Dependencies {
 
     object Misc {
       private val ScaffeineVersion = "5.3.0"
-      private val LogbackVersion = "1.6.6"
+      private val LogbackVersion = "1.6.8"
       private val ScalaTestVersion = "3.2.20"
 
       def scaffeine = "com.github.blemale" %% "scaffeine" % ScaffeineVersion
@@ -28,7 +28,7 @@ object Dependencies {
     // int[] parameters, the driver's statements and result sets under the pool's proxies), HikariCP for the pool the
     // default provider creates, circe for the jsonb metadata column.
     object Database {
-      private val PostgresqlVersion = "42.7.14"
+      private val PostgresqlVersion = "42.7.15"
       private val HikariCPVersion = "7.1.0"
       private val CirceVersion = "0.14.17"
 
