@@ -14,7 +14,7 @@ object ProjectAutoPlugin extends AutoPlugin {
       organizationName := "SwissBorg",
       organizationHomepage := None,
       homepage := Some(url("https://github.com/SwissBorg/pekko-persistence-postgres")),
-      licenses := Seq("Apache-2.0" -> url("https://opensource.org/licenses/Apache-2.0")),
+      licenses := Seq(License.Apache2),
       description := "A plugin for storing events in a PostgreSQL journal",
       startYear := Some(2020),
       developers := List(
