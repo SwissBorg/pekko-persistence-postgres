@@ -108,26 +108,11 @@ final class DatabaseSettings private (
   /** Writer lanes of the journal. None: chosen from the pool size, see [[PostgresDatabase.writerLaneCount]]. */
   val writerLanes: Option[Int] = int("writer-lanes").filter(_ > 0)
 
-  /** Whether the writer lanes and reader threads pin their connections (`pin-connections`), when the pool leaves room
-    * for them (see [[PostgresDatabase.pinsConnections]]). Off: each operation borrows a connection and gives it back.
-    */
-  val pinConnections: Boolean = boolean("pin-connections").getOrElse(DefaultPinConnections)
-
   /** Most reader threads. None: chosen from the pool size, see [[PostgresDatabase.readerThreadCount]]. */
   val readerThreads: Option[Int] = int("reader-threads").filter(_ > 0)
 
   /** The most reads queued on the reader threads (the legacy `queueSize`): a read is rejected at once beyond that. */
   val readerQueueSize: Int = int("queueSize").filter(_ > 0).getOrElse(DefaultQueueSize)
-
-  /** An idle pinned connection runs a validity check this often, off the critical path. */
-  val connectionKeepaliveInterval: FiniteDuration =
-    duration("connection-keepalive-interval").getOrElse(DefaultKeepaliveInterval)
-
-  /** A connection pinned for longer than this is returned to the pool, and another one borrowed, right after it was
-    * last used. Keep it below the pool's maximum connection lifetime.
-    */
-  val maxPinnedConnectionLifetime: FiniteDuration =
-    duration("max-pinned-connection-lifetime").getOrElse(DefaultMaxPinnedLifetime)
 
   /** How long a writer lane waits for the database to answer before it gives up on its connection (the driver's network
     * timeout, set on the lanes' connections): None (`0`, the default) to wait for the outcome. An INSERT given up on
@@ -138,6 +123,12 @@ final class DatabaseSettings private (
       case timeout if timeout > Duration.Zero => Some(timeout)
       case _                                  => None
     }
+
+  /** The settings of 0.10.0-RC releases that the `db` block still sets and that no longer exist (the pinning of
+    * connections by the plugin's threads): the plugin warns about them once per database. In a legacy `slick.db` block
+    * they are reported as unused by [[legacyFallback]].
+    */
+  val removedKeys: List[String] = RemovedDbKeys.filter(key => blocks.headOption.exists(_.hasPath(key)))
 
   // The first value found, block by block
   private def first[A](read: Config => Option[A]): Option[A] =
@@ -155,9 +146,7 @@ final class DatabaseSettings private (
 
   override def toString: String =
     s"DatabaseSettings(url=$url, user=$user, jndiName=$jndiName, poolName=$poolName, maxConnections=$maxConnections, " +
-      s"pinConnections=$pinConnections, writerLanes=$writerLanes, readerThreads=$readerThreads, " +
-      s"keepalive=$connectionKeepaliveInterval, " +
-      s"maxPinnedLifetime=$maxPinnedConnectionLifetime, writerNetworkTimeout=$writerNetworkTimeout)"
+      s"writerLanes=$writerLanes, readerThreads=$readerThreads, writerNetworkTimeout=$writerNetworkTimeout)"
 }
 
 object DatabaseSettings {
@@ -167,9 +156,6 @@ object DatabaseSettings {
   // As in the reference configuration of 0.9.x
   val DefaultConnectionTimeoutMillis: Long = 180000L
   val DefaultQueueSize: Int = 10000
-  val DefaultPinConnections: Boolean = false
-  val DefaultKeepaliveInterval: FiniteDuration = 10.seconds
-  val DefaultMaxPinnedLifetime: FiniteDuration = 5.minutes
   val DefaultWriterNetworkTimeout: FiniteDuration = Duration.Zero
 
   /** What a plugin's configuration still reads from its legacy `slick` block, which 0.9.x read: the plugin warns about
@@ -232,9 +218,14 @@ object DatabaseSettings {
   )
   private def namesOf(key: String): Set[String] = Aliases.find(_.contains(key)).getOrElse(Set(key))
 
-  // Keys of a plugin's legacy slick.db block that the plugin ignores: they configured Slick or its executor
+  // Settings of 0.10.0-RC releases that no longer exist: the plugin's threads pinned their connections with them
+  private val RemovedDbKeys: List[String] =
+    List("pin-connections", "connection-keepalive-interval", "max-pinned-connection-lifetime")
+
+  // Keys of a plugin's legacy slick.db block that the plugin ignores: they configured Slick or its executor, or are
+  // settings that no longer exist
   private val IgnoredLegacyDbKeys: Set[String] =
-    Set("numThreads", "connectionPool", "keepAliveConnection", "autoCommit")
+    Set("numThreads", "connectionPool", "keepAliveConnection", "autoCommit") ++ RemovedDbKeys
 
   // The keys of a db (or legacy slick.db) block that the plugin reads itself, under all their names: every other key is
   // left to the database provider. Keep in line with the settings read above.
@@ -258,12 +249,9 @@ object DatabaseSettings {
     "isolateInternalQueries",
     "allowPoolSuspension",
     "properties",
-    "pin-connections",
     "writer-lanes",
     "reader-threads",
     "queueSize",
-    "connection-keepalive-interval",
-    "max-pinned-connection-lifetime",
     "writer-network-timeout"
   )
 

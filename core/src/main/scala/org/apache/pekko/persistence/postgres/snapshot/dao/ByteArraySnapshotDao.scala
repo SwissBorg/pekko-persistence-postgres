@@ -16,7 +16,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
 /** The snapshot DAO: every operation is one statement, run in auto-commit mode on one of the database's reader threads,
-  * with the connection pinned to that thread (no pool borrow, so no validity check after an idle period).
+  * with a connection borrowed for it.
   *
   *   - Loading a snapshot is one round trip; the row is deserialized on the reader thread, which completes the future
   *     with the snapshot, so it reaches the snapshot store without another thread hop.

@@ -33,7 +33,7 @@ trait DatabaseProvider {
   * the actor system terminates.
   *
   * Plugins that name the same JNDI data source share one database, closed when the actor system terminates: the threads
-  * of each would otherwise pin connections of the same pool, which cannot hold them all.
+  * of each would otherwise borrow from the same pool, sized for one plugin's threads.
   */
 class DefaultDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
 
