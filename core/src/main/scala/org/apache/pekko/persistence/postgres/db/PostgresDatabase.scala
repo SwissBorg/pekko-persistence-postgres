@@ -7,21 +7,21 @@ import org.slf4j.{Logger, LoggerFactory}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.naming.InitialContext
 import javax.sql.DataSource
+import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** A database the plugin runs its statements on: the `DataSource` a [[DatabaseProvider]] supplies, plus the threads the
-  * plugin owns on it, which borrow a connection of the pool for each operation, or with `pin-connections` keep one
-  * while it is healthy:
+  * plugin owns on it, which borrow a connection of the pool for each operation and give it back right after:
   *   - [[writerLanes]], the journal's writer lanes;
   *   - [[readers]], the reader threads.
   *
   * Both start on first use and stop when the database is closed. Several plugins configured with the same shared
   * database (`use-shared-db`) share one instance, so its pool, lanes and readers.
   *
-  * The lanes and readers together never pin more connections than the pool holds, so none of them can wait for a
-  * connection pinned by another: see [[pinsConnections]], [[writerLaneCount]] and [[readerThreadCount]]. That holds per
-  * instance: a provider must not wrap one pool in several instances (share one instance instead), or must size each
-  * one's threads with `writer-lanes` and `reader-threads` so that together they fit in the pool.
+  * Lanes and readers beyond the pool's size wait for a connection, up to the pool's `connectionTimeout`: see
+  * [[writerLaneCount]] and [[readerThreadCount]], and the warning logged when they may. That holds per instance: a
+  * provider should not wrap one pool in several instances (share one instance instead), or should size each one's
+  * threads with `writer-lanes` and `reader-threads` so that together they fit in the pool.
   *
   * @param allowShutdown
   *   whether the plugin that obtained the database closes it when it stops. A shared database is closed when the actor
@@ -57,75 +57,32 @@ final class PostgresDatabase private (
   /** The size of the connection pool: [[poolSize]], or `maxConnections` (20 by default) when it is unknown. */
   val maxPoolSize: Int = poolSize.getOrElse(settings.maxConnections)
 
-  /** Whether the writer lanes and the readers pin their connections: with `pin-connections = on` (off by default), when
-    * the pool size is known and leaves room for a lane and a reader (2 connections or more). Otherwise each of them
-    * borrows a connection for each operation (a lane: for each batch) and gives it back right after, as 0.9.x did: by
-    * default, with a pool of one connection, or with a data source of unknown size (set `maxConnections` to the
-    * connections the plugin may take from it to let its threads pin them).
-    *
-    * Pinning saves the pool's validity check on borrow, a round trip that HikariCP runs on a connection idle for more
-    * than 500 ms (its `com.zaxxer.hikari.aliveBypassWindowMs` system property, for every pool of the JVM), and keeps
-    * the database's sessions warm. It costs connections held for good: a pinned connection counts as in use for the
-    * pool, which then never shrinks back to its minimum idle, and its plugin finds a dead connection when a statement
-    * fails on it rather than when it borrows it.
-    */
-  val pinsConnections: Boolean = settings.pinConnections && poolSize.exists(_ >= 2)
-
   /** The number of writer lanes: `writer-lanes`, or by default a quarter of the pool, between 2 and 4 (1 for a pool of
-    * fewer than 4 connections). Each lane takes a connection, and a lane batches every write queued behind the one it
-    * is writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool stays available to
-    * the readers. A single lane would run one INSERT at a time: with 100 actors persisting at once on a pool of 5, two
-    * lanes took about 40% less time than one (journal perf specs, local database). When the lanes pin connections, they
-    * leave at least one to the readers.
+    * fewer than 4 connections). Each lane holds a connection while it writes, and a lane batches every write queued
+    * behind the one it is writing, so a few lanes give a busy journal enough parallel INSERTs while most of the pool
+    * stays available to the readers. A single lane would run one INSERT at a time: with 100 actors persisting at once
+    * on a pool of 5, two lanes took about 40% less time than one (journal perf specs, local database).
     */
   val writerLaneCount: Int = {
     val default = math.max(1, math.max(math.min(2, maxPoolSize / 2), math.min(4, maxPoolSize / 4)))
-    settings.writerLanes match {
-      case Some(configured) if pinsConnections && configured > maxPoolSize - 1 =>
-        log.warn(
-          s"$this: writer-lanes = $configured leaves no connection of its pool of $maxPoolSize to the readers: " +
-            s"it runs ${maxPoolSize - 1} lanes"
-        )
-        maxPoolSize - 1
-      case Some(configured) => configured
-      case None             => default
-    }
+    settings.writerLanes.getOrElse(default)
   }
 
-  /** The most reader threads: `reader-threads`, or by default 8, and when the threads pin connections at most what the
-    * writer lanes leave of the pool, while they run (the lanes start with the journal; a database that never runs them,
-    * the snapshot store's own, say, gives its readers the whole pool). Readers start on demand, so an instance only
-    * pins as many connections as it had concurrent reads. Measured on bursts of recoveries (many persistent actors
-    * starting at once): with a network round trip of 1 ms, 8 readers recovered 500 actors about 30% faster than 0.9.x
-    * on a pool of 10 connections, where 4 readers were 25% slower; on a local database, 16 readers made 100 recoveries
-    * followed by their writes twice as slow as 4 or 8.
+  /** The most reader threads: `reader-threads`, or by default 8. Readers start on demand, so an instance only runs as
+    * many as it had concurrent reads. Measured on bursts of recoveries (many persistent actors starting at once): with
+    * a network round trip of 1 ms, 8 readers recovered 500 actors about 30% faster than 0.9.x on a pool of 10
+    * connections, where 4 readers were 25% slower; on a local database, 16 readers made 100 recoveries followed by
+    * their writes twice as slow as 4 or 8.
     */
-  def readerThreadCount: Int = readerThreadCount(withLanes = lanes ne null)
+  val readerThreadCount: Int = settings.readerThreads.getOrElse(DefaultReaderThreads)
 
-  /** The most reader threads with or without the writer lanes running. */
-  private[db] def readerThreadCount(withLanes: Boolean): Int = {
-    val wanted = settings.readerThreads.getOrElse(DefaultReaderThreads)
-    if (!pinsConnections) wanted
-    else math.max(1, math.min(wanted, maxPoolSize - (if (withLanes) writerLaneCount else 0)))
-  }
-
-  /** How the lanes and readers keep their connections. */
-  val pinning: PinningSettings = PinningSettings(settings, dataSource).copy(pin = pinsConnections)
-
-  if (settings.pinConnections && !pinsConnections)
-    poolSize match {
-      case Some(size) =>
-        log.warn(
-          s"$this: a pool of $size connection cannot hold one for a writer lane and one for a reader: the plugin's " +
-            "threads borrow a connection for each operation. Use a pool of 2 connections or more."
-        )
-      case None =>
-        log.warn(
-          s"$this: the size of the pool of ${dataSource.getClass.getName} is unknown, so the plugin's threads " +
-            "borrow a connection for each operation. Set db.maxConnections to the number of connections the plugin " +
-            "may take from it to let them keep their connections, which saves a validity check on borrow."
-        )
-    }
+  // Once per database: settings of 0.10.0-RC releases that no longer exist
+  if (settings.removedKeys.nonEmpty)
+    log.warn(
+      s"$this: ${settings.removedKeys.mkString(", ")} ${if (settings.removedKeys.size == 1) "is" else "are"} no " +
+        "longer read: the plugin's threads borrow a connection for each operation. To skip HikariCP's validity check " +
+        "on borrow, raise its com.zaxxer.hikari.aliveBypassWindowMs system property."
+    )
 
   // Once per database, so once per plugin unless plugins share it: the legacy keys this configuration still relies on
   settings.legacyFallback.foreach(fallback => log.warn(s"$this: ${fallback.message}"))
@@ -154,11 +111,14 @@ final class PostgresDatabase private (
       lock.synchronized {
         checkOpen()
         if (lanes eq null) {
-          // The lanes take connections of the pool the readers use: the readers above what the lanes leave stop first
-          if (readerPool ne null) readerPool.limitTo(readerThreadCount(withLanes = true))
           warnIfOversubscribed(withLanes = true)
-          val lanePinning = pinning.copy(networkTimeout = settings.writerNetworkTimeout)
-          lanes = new WriterLanes(dataSource, lanePinning, writerLaneCount, threadNamePrefix)
+          lanes = new WriterLanes(
+            dataSource,
+            settings.validationTimeout.millis,
+            settings.writerNetworkTimeout,
+            writerLaneCount,
+            threadNamePrefix
+          )
         }
         lanes
       }
@@ -172,13 +132,14 @@ final class PostgresDatabase private (
       lock.synchronized {
         checkOpen()
         if (readerPool eq null) {
-          val count = readerThreadCount
-          settings.readerThreads.foreach { configured =>
-            if (configured > count)
-              log.warn(s"$this: reader-threads = $configured does not fit in its pool of $maxPoolSize: up to $count")
-          }
           warnIfOversubscribed(withLanes = lanes ne null)
-          readerPool = new ReaderPool(dataSource, pinning, count, threadNamePrefix, settings.readerQueueSize)
+          readerPool = new ReaderPool(
+            dataSource,
+            settings.validationTimeout.millis,
+            readerThreadCount,
+            threadNamePrefix,
+            settings.readerQueueSize
+          )
         }
         readerPool
       }
@@ -190,21 +151,20 @@ final class PostgresDatabase private (
   // connectionTimeout, and then fail (a writer lane's batch included). Checked when the lanes or the readers start, as
   // only then is it known whether the database runs lanes (a snapshot store's own never does); reported once.
   private def warnIfOversubscribed(withLanes: Boolean): Unit =
-    if (!pinsConnections)
-      poolSize.foreach { size =>
-        val laneCount = if (withLanes) writerLaneCount else 0
-        val readers = readerThreadCount(withLanes)
-        if (laneCount + readers > size && oversubscriptionWarned.compareAndSet(false, true)) {
-          val threads =
-            if (laneCount > 0) s"its $laneCount writer lanes and up to $readers reader threads"
-            else s"its up to $readers reader threads"
-          log.warn(
-            s"$this: $threads may borrow more connections than its pool of $size holds: beyond it, they wait for " +
-              "one up to the pool's connectionTimeout. Set writer-lanes and reader-threads to fit the pool, or " +
-              "enlarge the pool."
-          )
-        }
+    poolSize.foreach { size =>
+      val laneCount = if (withLanes) writerLaneCount else 0
+      val readers = readerThreadCount
+      if (laneCount + readers > size && oversubscriptionWarned.compareAndSet(false, true)) {
+        val threads =
+          if (laneCount > 0) s"its $laneCount writer lanes and up to $readers reader threads"
+          else s"its up to $readers reader threads"
+        log.warn(
+          s"$this: $threads may borrow more connections than its pool of $size holds: beyond it, they wait for " +
+            "one up to the pool's connectionTimeout. Set writer-lanes and reader-threads to fit the pool, or " +
+            "enlarge the pool."
+        )
       }
+    }
 
   private def checkOpen(): Unit =
     if (closed.get()) throw new IllegalStateException(s"The database $this is closed")

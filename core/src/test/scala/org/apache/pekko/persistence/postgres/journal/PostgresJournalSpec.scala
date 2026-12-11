@@ -280,7 +280,5 @@ class PartitionedJournalSpecUseJournalMetadata
 class PlainJournalSpec extends PostgresJournalSpec("plain-application.conf", Plain)
 class PlainJournalSpecSharedDb extends PostgresJournalSpec("plain-shared-db-application.conf", Plain)
 class PlainJournalSpecPhysicalDelete extends PostgresJournalSpec("plain-application-with-hard-delete.conf", Plain)
-// The plugin's threads pin their connections (pin-connections = on; off by default)
-class PlainPinnedJournalSpec extends PostgresJournalSpec("plain-application-pinned.conf", Plain)
 class PlainJournalSpecUseJournalMetadata
     extends PostgresJournalSpec("plain-application-with-use-journal-metadata.conf", Plain)

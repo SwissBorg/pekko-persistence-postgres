@@ -76,24 +76,21 @@ pool, and the threads the plugin runs on it. Every key is optional; the defaults
 | `connectionTimeout` | 180 s | how long a borrow waits for a connection |
 | `validationTimeout` | 5 s | how long a validity check may take |
 | `idleTimeout` | 10 min | |
-| `maxLifetime` | 30 min | keep it above twice `max-pinned-connection-lifetime` |
-| `leakDetectionThreshold` | 0 (disabled) | keep it 0, or above `max-pinned-connection-lifetime`: a pinned connection counts as in use |
+| `maxLifetime` | 30 min | |
+| `leakDetectionThreshold` | 0 (disabled) | |
 | `initializationFailTimeout` | -1 | |
 | `poolName` | HikariCP's | also names the plugin's threads (unset: after the HikariCP pool a provider supplies) |
 | `properties { }` | | driver (or data source) properties |
 | `driver`, `dataSourceClass`, `keepaliveTime`, `connectionTestQuery`, `connectionInitSql`, `catalog`, `schema`, `transactionIsolation`, `readOnly`, `registerMbeans`, `exceptionOverrideClassName`, `isolateInternalQueries`, `allowPoolSuspension` | | passed to HikariCP when set |
-| `pin-connections` | off | the lanes and readers borrow a connection for each operation (a lane: for each batch); on: they keep their connections |
-| `writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal (at most the pool minus one) |
-| `reader-threads` | 8; with pinned connections, at most what the writer lanes leave of the pool | most reader threads (started on demand); borrowing threads beyond the pool wait for a connection, with a warning when configured counts lead to that |
+| `writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal |
+| `reader-threads` | 8 | most reader threads (started on demand); lanes and readers beyond the pool wait for a connection, with a warning when they may |
 | `queueSize` | 10000 | most reads waiting for a reader thread: a read is rejected at once beyond that |
-| `connection-keepalive-interval` | 10 s | an idle pinned connection is checked this often, off the critical path |
-| `max-pinned-connection-lifetime` | 5 min (at most half of `maxLifetime`) | a pinned connection is replaced after that long, right after its last use |
 | `writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long; an INSERT given up on can still commit afterwards |
 
-The keys from `pin-connections` on are read from the `db` block whatever the
+The keys from `writer-lanes` on are read from the `db` block whatever the
 [database provider](#customized-loading-of-the-db-connection). Within one block the HikariCP name of a key wins over
 its legacy name, and a plugin's `db` block wins over its legacy `slick.db` block whatever the names used in each.
-How the plugin uses the lanes, readers and pinned connections is described in [Connections and threads](deadlocks).
+How the plugin uses the lanes, readers and connections is described in [Connections and threads](deadlocks).
 
 ### One database connection pool per journal type
 
@@ -156,7 +153,7 @@ class MyDatabaseProvider(system: ActorSystem) extends DatabaseProvider {
 
 A provider may return the same instance to several plugins, to share one pool; it then passes `allowShutdown = false`
 and closes the database itself, typically when the actor system terminates. It must not wrap one pool in several
-`PostgresDatabase` instances: the threads of each pin connections of the pool, which cannot hold them all (or set
+`PostgresDatabase` instances: the threads of each borrow from the pool as if it were theirs alone (or set
 `writer-lanes` and `reader-threads` of each so that together they fit). Configure its fully qualified class name:
 
 ```hocon
@@ -182,9 +179,8 @@ postgres-journal {
 
 The plugins that name the same JNDI data source share one database (its threads, closed when the actor system
 terminates), whose settings are those of the first plugin started. Unless the data source is a HikariCP pool, the
-plugin cannot read its size: set `maxConnections` to the number of connections the plugin may take from it, for its
-threads to keep (pin) their connections. Without it, they borrow a connection for each operation and give it back, as
-0.9.x did, which costs the pool's validity check on borrow.
+plugin cannot read its size: set `maxConnections` to the number of connections the plugin may take from it, so that it
+sizes its writer lanes from it and warns when its threads may need more.
 
 For a shared database:
 
