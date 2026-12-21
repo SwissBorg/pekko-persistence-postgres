@@ -1,7 +1,7 @@
 package org.apache.pekko.persistence.postgres
 package journal.dao
 
-import com.typesafe.config.ConfigValueFactory
+import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
 import io.circe.Json
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.Tagged
@@ -227,9 +227,10 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
   it should "make the lane discard a connection that failed while creating partitions" in {
     // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
     // connection, and every write of a new persistence id on that lane failed on it. A lane giving it back would do
-    // the same: with a pool of one connection, used again within 500 ms, HikariCP hands it out without checking it
-    val database =
-      DatabaseExtension(system).database(cfg.withValue("db.maxConnections", ConfigValueFactory.fromAnyRef(1)))
+    // the same: with a pool of one connection, used again within 500 ms, HikariCP hands it out without checking it.
+    // The pool does not evict on errors by itself (HikariCP would on this 57P01): only the lane's discard replaces it.
+    val pool = TestDataSources.pool(TestDataSources.simple(), evictOnErrors = false)
+    val database = PostgresDatabase(pool, ConfigFactory.parseString("db.maxConnections = 1"), true, () => pool.close())
     val dao = new NestedPartitionsJournalDao(database, journalConfig, serialization)
     try {
       def write(pid: String) = dao.asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e1", 1L, pid))))

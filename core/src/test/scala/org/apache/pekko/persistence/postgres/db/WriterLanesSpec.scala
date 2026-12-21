@@ -260,9 +260,11 @@ class WriterLanesSpec extends SimpleSpec {
       }
     }
   }
+
   it should "discard its connection after a connection failure, so the next batch writes on a fresh one" in {
     val dataSource = new CountingDataSource(simple())
-    withPool(dataSource) { pool =>
+    // HikariCP would evict the connection itself on 57P01: kept from it, only the lane's discard replaces it
+    withPool(dataSource, evictOnErrors = false) { pool =>
       withLanes(pool, lanes = 1) { lanes =>
         val writer = new TestWriter(maxBatchWeight = 100)
         val first = new TestJob("pid-term", Seq(1L), writer)
@@ -281,6 +283,67 @@ class WriterLanesSpec extends SimpleSpec {
         lanes.submit("pid-term", next)
         next.future.futureValue
         writer.batches.asScala.last._2 should not be firstBackend
+        dataSource.borrowed.get shouldBe 2
+        eventually(dataSource.closed.get shouldBe 1)
+      }
+    }
+  }
+
+  it should "discard its connection after a failure without SQL state, which HikariCP does not evict on" in {
+    val dataSource = new CountingDataSource(simple())
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid-io", Seq(1L), writer)
+        lanes.submit("pid-io", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
+        val broken = new TestWriter(maxBatchWeight = 100) {
+          override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit =
+            throw new SQLException("An I/O error occurred while sending to the backend.")
+        }
+        val failed = new TestJob("pid-io", Seq(2L), broken)
+        lanes.submit("pid-io", failed)
+        failed.future.failed.futureValue shouldBe a[SQLException]
+        val next = new TestJob("pid-io", Seq(3L), writer)
+        lanes.submit("pid-io", next)
+        next.future.futureValue
+        writer.batches.asScala.last._2 should not be firstBackend
+        rowsOf("pid-io") shouldBe List(1L, 3L)
+        dataSource.borrowed.get shouldBe 2
+        eventually(dataSource.closed.get shouldBe 1)
+      }
+    }
+  }
+
+  it should "discard a connection its writer left out of auto-commit, rather than give back an open transaction" in {
+    // HikariCP would roll the transaction back and hand the same connection out again: only the lane replaces it
+    val dataSource = new CountingDataSource(simple())
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid-tx", Seq(1L), writer)
+        lanes.submit("pid-tx", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
+        // a statement error after an insert in a transaction the writer opened and did not end
+        val leaving = new TestWriter(maxBatchWeight = 100) {
+          override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
+            connection.setAutoCommit(false)
+            super.write(connection, jobs)
+            throw new SQLException("a row refused after its insert", "22023")
+          }
+        }
+        val failed = new TestJob("pid-tx", Seq(2L), leaving)
+        lanes.submit("pid-tx", failed)
+        failed.future.failed.futureValue shouldBe a[SQLException]
+        val next = new TestJob("pid-tx", Seq(3L), writer)
+        lanes.submit("pid-tx", next)
+        next.future.futureValue
+        leaving.batches.asScala.map(_._2).toList shouldBe List(firstBackend)
+        writer.batches.asScala.last._2 should not be firstBackend
+        // the insert of the open transaction was never committed
+        rowsOf("pid-tx") shouldBe List(1L, 3L)
         dataSource.borrowed.get shouldBe 2
         eventually(dataSource.closed.get shouldBe 1)
       }

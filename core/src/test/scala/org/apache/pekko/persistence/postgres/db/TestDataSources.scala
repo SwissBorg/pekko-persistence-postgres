@@ -1,12 +1,12 @@
 package org.apache.pekko.persistence.postgres.db
 
 import com.typesafe.config.{Config, ConfigFactory}
-import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
+import com.zaxxer.hikari.{HikariConfig, HikariDataSource, SQLExceptionOverride}
 import org.postgresql.ds.PGSimpleDataSource
 
 import java.io.PrintWriter
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
-import java.sql.Connection
+import java.sql.{Connection, SQLException}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger
 import javax.sql.DataSource
@@ -31,20 +31,25 @@ object TestDataSources {
 
   /** A HikariCP pool of `size` connections over `underlying`, which opens its connections on demand only: a connection
     * given back is handed out again (the same backend), one discarded (evicted) is replaced by a new one.
+    *
+    * HikariCP evicts a connection by itself when a statement on it fails with the SQL states it knows (class 08, 57P01,
+    * ...). With `evictOnErrors = false` it does not: only the plugin's own discard replaces the connection then, as the
+    * tests of that discard need.
     */
-  def withPool[A](underlying: DataSource, size: Int = 1)(f: HikariDataSource => A): A = {
-    val p = pool(underlying, size)
+  def withPool[A](underlying: DataSource, size: Int = 1, evictOnErrors: Boolean = true)(f: HikariDataSource => A): A = {
+    val p = pool(underlying, size, evictOnErrors)
     try f(p)
     finally p.close()
   }
 
   /** The pool of [[withPool]], for the caller to close. */
-  def pool(underlying: DataSource, size: Int = 1): HikariDataSource = {
+  def pool(underlying: DataSource, size: Int = 1, evictOnErrors: Boolean = true): HikariDataSource = {
     val config = new HikariConfig()
     config.setDataSource(underlying)
     config.setMaximumPoolSize(size)
     config.setMinimumIdle(0)
     config.setInitializationFailTimeout(-1)
+    if (!evictOnErrors) config.setExceptionOverrideClassName(classOf[NeverEvictOnErrors].getName)
     new HikariDataSource(config)
   }
 
@@ -69,6 +74,11 @@ object TestDataSources {
       out.reverse
     } finally st.close()
   }
+}
+
+/** Keeps HikariCP from evicting a connection on the errors it recognizes: see [[TestDataSources.withPool]]. */
+final class NeverEvictOnErrors extends SQLExceptionOverride {
+  override def adjudicate(e: SQLException): SQLExceptionOverride.Override = SQLExceptionOverride.Override.DO_NOT_EVICT
 }
 
 /** A data source counting the connections borrowed, closed and validated (`isValid`). */

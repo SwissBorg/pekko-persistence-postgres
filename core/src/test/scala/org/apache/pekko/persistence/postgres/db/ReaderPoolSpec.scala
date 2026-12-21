@@ -114,10 +114,26 @@ class ReaderPoolSpec extends SimpleSpec {
 
   it should "discard its connection after a connection failure, so the next read runs on a fresh one" in {
     val dataSource = new CountingDataSource(simple())
-    withPool(dataSource) { pool =>
+    // HikariCP would evict the connection itself on 57P01: kept from it, only the reader's discard replaces it
+    withPool(dataSource, evictOnErrors = false) { pool =>
       withReaders(pool, maxThreads = 1) { readers =>
         val before = readers.run(backendPid).futureValue
         readers.run(terminateOwnBackend).failed.futureValue shouldBe a[SQLException]
+        readers.run(backendPid).futureValue should not be before
+        eventually(dataSource.closed.get shouldBe 1)
+      }
+    }
+  }
+
+  it should "discard its connection after a failure without SQL state, which HikariCP does not evict on" in {
+    val dataSource = new CountingDataSource(simple())
+    withPool(dataSource) { pool =>
+      withReaders(pool, maxThreads = 1) { readers =>
+        val before = readers.run(backendPid).futureValue
+        readers
+          .run[Int](_ => throw new SQLException("An I/O error occurred while sending to the backend."))
+          .failed
+          .futureValue shouldBe a[SQLException]
         readers.run(backendPid).futureValue should not be before
         eventually(dataSource.closed.get shouldBe 1)
       }
