@@ -216,21 +216,6 @@ What to check:
   journal only for a persistence id without a row, as 0.9.x did: one statement that does both would lock every
   partition of the journal (see below). The read journal's `currentLastSequenceNumberByPersistenceId` reads it the
   same way as the journal of its layout.
-- Replays of the partitioned layout with journal metadata bound `ordering` from below with the persistence id's
-  `min_ordering`, as a parameter, as 0.9.x did with the `min_ordering` it looked up first. It comes from the
-  persistence id's journal metadata row, which the highest sequence number read of the recovery looked up just before
-  (or, when the replay does not find it, a lookup in its first batch): a replay no longer looks it up separately.
-  Postgres plans the statement with the bound and leaves the partitions below it out of the plan, so that it opens and
-  locks only those it reads. A bound that the statement computes itself, in a subquery, only lets Postgres skip
-  partitions as it runs the statement, after it opened and locked every partition and index; past 16 locks a backend
-  takes them in the shared lock table, where concurrent replays and reads wait on each other
-  (`LWLock:LockManager`). The replay statement and the journal metadata lookup are sent unnamed (pgjdbc's
-  `prepareThreshold` 0 for them alone), so that Postgres plans each execution with its values rather than switching to
-  a generic plan, which holds every partition; a `plan_cache_mode = force_generic_plan` would still force one.
-- The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
-  `PartitionedReadJournalDao` and `use-journal-metadata`) still look `min_ordering` up once per query and pass it as a
-  parameter, and their statement bounded by it is now sent unnamed too: 0.9.x left the driver to prepare it on the
-  server after 5 executions on a connection, and Postgres could then plan it generically and lock every partition.
 - Replays of the partitioned layout with journal metadata no longer read every partition from the persistence id's
   first event. 0.9.x bounded `ordering` from below with the persistence id's `min_ordering`, so replaying the few
   events after a snapshot read every partition written since the persistence id's first event: the older the
@@ -246,15 +231,13 @@ What to check:
   number read of the recovery looked up just before (or, when the replay does not find it, a lookup in its first
   batch), gives the windows and the `min_ordering` of the statement without window. Postgres then plans each
   statement with the bounds and leaves the partitions outside them out of the plan, so that it opens and locks only
-  those it reads. Bounds that a statement computes itself, as 0.9.x's `min_ordering` subquery, only let Postgres skip
-  partitions as it runs the statement, after it opened and locked every partition and index; past 16 locks a backend
-  takes them in the shared lock table, where concurrent replays and reads wait on each other (`LWLock:LockManager`).
+  those it reads, as 0.9.x did with the `min_ordering` it looked up first. Bounds that a statement computes itself, in
+  a subquery, only let Postgres skip partitions as it runs the statement, after it opened and locked every partition
+  and index; past 16 locks a backend takes them in the shared lock table, where concurrent replays and reads wait on
+  each other (`LWLock:LockManager`). Replays without windows (`[]`) take `min_ordering` from the row the same way.
   These statements, and the journal metadata lookup, are sent unnamed (pgjdbc's `prepareThreshold` 0 for them alone),
   so that Postgres plans each execution with its values rather than switching to a generic plan, which holds every
-  partition; a `plan_cache_mode = force_generic_plan` would still force one. The read journal's windows still compute
-  their bounds in the statement. Passing those as parameters too is left for later: on a production journal, the
-  `LWLock:LockManager` waits measured negligible next to the reads from disk that the windows remove. Watch that wait
-  event as the partition count grows.
+  partition; a `plan_cache_mode = force_generic_plan` would still force one.
 - The read journal's events by persistence id (`eventsByPersistenceId`, `currentEventsByPersistenceId`, with the
   `PartitionedReadJournalDao` and `use-journal-metadata`) read windows of partitions the same way
   (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did), with the bounds as parameters too. A batch
