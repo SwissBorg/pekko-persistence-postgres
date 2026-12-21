@@ -32,32 +32,22 @@ class FlatJournalWritePathTest extends SharedActorSystemTestSpec("plain-applicat
     super.afterAll()
   }
 
-  // The connections of a database's pool that are in use, pinned ones included
+  // The connections of a database's pool that are in use
   private def activeConnections(db: PostgresDatabase): Int =
     db.dataSource.unwrap(classOf[com.zaxxer.hikari.HikariDataSource]).getHikariPoolMXBean.getActiveConnections
 
-  "pin-connections" should "keep the lanes' and readers' connections when on, give them back after use when off" in {
-    def writeAndRead(db: PostgresDatabase): Unit = {
-      val dao = new FlatJournalDao(db, journalConfig, serialization)
-      val pids = (1 to 8).map(i => s"pin-$i-${UUID.randomUUID()}")
-      dao.asyncWriteMessages(pids.map(pid => AtomicWrite(PersistentRepr("e1", 1L, pid)))).futureValue shouldBe Nil
-      pids.foreach(pid => dao.highestSequenceNr(pid, 0L).futureValue shouldBe 1L)
-    }
-    val off =
-      DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(false)))
-    try {
-      off.pinsConnections shouldBe false
-      writeAndRead(off)
-      eventually(activeConnections(off) shouldBe 0)
-    } finally off.close()
-    val on =
+  "The plugin's threads" should "give their connections back to the pool after use, even with the removed pin-connections" in {
+    // pin-connections (0.10.0-RC releases) is no longer read: only reported as removed
+    val db =
       DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(true)))
     try {
-      on.pinsConnections shouldBe true
-      writeAndRead(on)
-      // the lanes that wrote and the readers that read keep their connections
-      activeConnections(on) should be > 0
-    } finally on.close()
+      db.settings.removedKeys shouldBe List("pin-connections")
+      val dao = new FlatJournalDao(db, journalConfig, serialization)
+      val pids = (1 to 8).map(i => s"borrow-$i-${UUID.randomUUID()}")
+      dao.asyncWriteMessages(pids.map(pid => AtomicWrite(PersistentRepr("e1", 1L, pid)))).futureValue shouldBe Nil
+      pids.foreach(pid => dao.highestSequenceNr(pid, 0L).futureValue shouldBe 1L)
+      eventually(activeConnections(db) shouldBe 0)
+    } finally db.close()
   }
 
   private def orderingsBySequenceNr(pid: String): List[Long] =
@@ -234,12 +224,12 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
     }
   }
 
-  it should "make the lane replace a connection that failed while creating partitions" in {
+  it should "make the lane discard a connection that failed while creating partitions" in {
     // Regression: a connection failure while creating partitions failed only the job, so the lane kept its dead
-    // connection, and every write of a new persistence id on that lane failed on it (with pinned connections: a
-    // borrowed one is checked by the pool after a failure)
+    // connection, and every write of a new persistence id on that lane failed on it. A lane giving it back would do
+    // the same: with a pool of one connection, used again within 500 ms, HikariCP hands it out without checking it
     val database =
-      DatabaseExtension(system).database(cfg.withValue("db.pin-connections", ConfigValueFactory.fromAnyRef(true)))
+      DatabaseExtension(system).database(cfg.withValue("db.maxConnections", ConfigValueFactory.fromAnyRef(1)))
     val dao = new NestedPartitionsJournalDao(database, journalConfig, serialization)
     try {
       def write(pid: String) = dao.asyncWriteMessages(Seq(AtomicWrite(PersistentRepr("e1", 1L, pid))))
@@ -249,14 +239,13 @@ class NestedPartitionsWritePathTest extends SharedActorSystemTestSpec("nested-pa
       def onSameLane(prefix: String) =
         Iterator.continually(s"$prefix-${UUID.randomUUID()}").find(lanes.laneOf(_) == lanes.laneOf(dead)).get
       val after = onSameLane("after")
-      // the lane has its connection
-      write(onSameLane("before")).futureValue shouldBe Nil
+      val before = onSameLane("before")
+      // the pool's only connection, then its backend killed: the next write gets it again, unchecked
+      write(before).futureValue shouldBe Nil
       TestDataSources.executeSql(
         "select pg_terminate_backend(pid) from pg_stat_activity " +
           "where datname = current_database() and pid <> pg_backend_pid()"
       )
-      // the pool checks a connection idle for 500 ms when it hands it out: its idle ones, killed too, are not reused
-      Thread.sleep(600)
       write(dead).failed.futureValue shouldBe a[java.sql.SQLException]
       write(after).futureValue shouldBe Nil
       TestDataSources.queryLongs(s"select count(*) from journal where persistence_id = '$after'") shouldBe List(1L)

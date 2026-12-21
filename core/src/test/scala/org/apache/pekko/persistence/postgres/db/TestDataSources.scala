@@ -1,6 +1,7 @@
 package org.apache.pekko.persistence.postgres.db
 
 import com.typesafe.config.{Config, ConfigFactory}
+import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import org.postgresql.ds.PGSimpleDataSource
 
 import java.io.PrintWriter
@@ -26,6 +27,25 @@ object TestDataSources {
     ds.setUser(user)
     ds.setPassword(password)
     ds
+  }
+
+  /** A HikariCP pool of `size` connections over `underlying`, which opens its connections on demand only: a connection
+    * given back is handed out again (the same backend), one discarded (evicted) is replaced by a new one.
+    */
+  def withPool[A](underlying: DataSource, size: Int = 1)(f: HikariDataSource => A): A = {
+    val p = pool(underlying, size)
+    try f(p)
+    finally p.close()
+  }
+
+  /** The pool of [[withPool]], for the caller to close. */
+  def pool(underlying: DataSource, size: Int = 1): HikariDataSource = {
+    val config = new HikariConfig()
+    config.setDataSource(underlying)
+    config.setMaximumPoolSize(size)
+    config.setMinimumIdle(0)
+    config.setInitializationFailTimeout(-1)
+    new HikariDataSource(config)
   }
 
   def withConnection[A](f: Connection => A): A = {

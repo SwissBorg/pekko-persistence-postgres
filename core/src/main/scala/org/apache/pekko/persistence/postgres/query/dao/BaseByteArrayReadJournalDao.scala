@@ -25,11 +25,11 @@ import scala.util.{Failure, Success, Try}
 
 /** The queries of the read journal, on the reader threads of its database.
   *
-  * Each query is one statement, one round trip, run on a reader thread's pinned connection in auto-commit mode; the
-  * rows are deserialized on that thread and the returned future completes there, so a poll of a live query costs no
-  * thread hop besides handing the statement to the reader. The Sources of [[ReadJournalDao]] run their query when they
-  * are materialized; the polls of the read journal's queries (the batch methods, and each batch of
-  * [[messagesWithBatch]]) materialize no stream.
+  * Each query is one statement, one round trip, run on a reader thread in auto-commit mode; the rows are deserialized
+  * on that thread and the returned future completes there, so a poll of a live query costs no thread hop besides
+  * handing the statement to the reader. The Sources of [[ReadJournalDao]] run their query when they are materialized;
+  * the polls of the read journal's queries (the batch methods, and each batch of [[messagesWithBatch]]) materialize no
+  * stream.
   */
 trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   def database: PostgresDatabase

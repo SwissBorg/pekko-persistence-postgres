@@ -1,6 +1,5 @@
 package org.apache.pekko.persistence.postgres.db
 
-import com.typesafe.config.ConfigFactory
 import org.apache.pekko.persistence.postgres.SimpleSpec
 import org.scalatest.time.{Millis, Seconds, Span}
 
@@ -64,8 +63,15 @@ object WriterLanesSpec {
     } finally st.close()
   }
 
-  def pinning(extra: String = ""): PinningSettings =
-    PinningSettings(DatabaseSettings(ConfigFactory.parseString(s"db { $extra }")), TestDataSources.simple())
+  /** The validity check timeout the lanes and readers of the tests use, for a data source other than HikariCP. */
+  val ValidationTimeout: FiniteDuration = 5.seconds
+
+  /** A statement that ends its own connection's backend, as a failover or a dead socket would: it fails with 57P01. */
+  def terminateOwnBackend(connection: Connection): Unit = {
+    val st = connection.createStatement()
+    try st.execute("select pg_terminate_backend(pg_backend_pid())")
+    finally st.close()
+  }
 
   /** A data source whose borrows block (interruptibly) once `blocked` is set, as with an unreachable database. */
   class BlockingDataSource(underlying: DataSource) extends CountingDataSource(underlying) {
@@ -102,15 +108,10 @@ class WriterLanesSpec extends SimpleSpec {
     super.afterAll()
   }
 
-  private def withLanes[A](
-      dataSource: DataSource,
-      lanes: Int,
-      extraSettings: String = "",
-      adjust: PinningSettings => PinningSettings = identity
-  )(
+  private def withLanes[A](dataSource: DataSource, lanes: Int, networkTimeout: Option[FiniteDuration] = None)(
       f: WriterLanes => A
   ): A = {
-    val writerLanes = new WriterLanes(dataSource, adjust(pinning(extraSettings)), lanes, "test")
+    val writerLanes = new WriterLanes(dataSource, ValidationTimeout, networkTimeout, lanes, "test")
     try f(writerLanes)
     finally writerLanes.close()
   }
@@ -180,114 +181,124 @@ class WriterLanesSpec extends SimpleSpec {
     }
   }
 
-  "A writer lane" should "fail every job of a failing batch, and keep its connection after a statement error" in {
+  "A writer lane" should "fail every job of a failing batch, and give its connection back after a statement error" in {
     val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1) { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val first = new TestJob("pid", Seq(1L), writer)
-      lanes.submit("pid", first)
-      first.future.futureValue
-      val firstBackend = writer.batches.asScala.head._2
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid", Seq(1L), writer)
+        lanes.submit("pid", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
 
-      // a duplicate and a valid write, batched together behind a blocker
-      val blocker = new TestJob("blocker", Seq(1L), writer, sleepMillis = 300)
-      lanes.submit("blocker", blocker)
-      eventually(writer.attempts.size shouldBe 2)
-      val duplicate = new TestJob("pid", Seq(1L), writer)
-      val valid = new TestJob("other", Seq(7L), writer)
-      lanes.submit("pid", duplicate)
-      lanes.submit("other", valid)
-      blocker.future.futureValue
-      duplicate.future.failed.futureValue shouldBe a[SQLException]
-      valid.future.failed.futureValue shouldBe a[SQLException]
-      rowsOf("other") shouldBe Nil
+        // a duplicate and a valid write, batched together behind a blocker
+        val blocker = new TestJob("blocker", Seq(1L), writer, sleepMillis = 300)
+        lanes.submit("blocker", blocker)
+        eventually(writer.attempts.size shouldBe 2)
+        val duplicate = new TestJob("pid", Seq(1L), writer)
+        val valid = new TestJob("other", Seq(7L), writer)
+        lanes.submit("pid", duplicate)
+        lanes.submit("other", valid)
+        blocker.future.futureValue
+        duplicate.future.failed.futureValue shouldBe a[SQLException]
+        valid.future.failed.futureValue shouldBe a[SQLException]
+        rowsOf("other") shouldBe Nil
 
-      val next = new TestJob("other", Seq(8L), writer)
-      lanes.submit("other", next)
-      next.future.futureValue
-      // a unique violation leaves the connection usable: the lane keeps it
-      writer.batches.asScala.last._2 shouldBe firstBackend
-      rowsOf("other") shouldBe List(8L)
-      dataSource.borrowed.get shouldBe 1
-      dataSource.closed.get shouldBe 0
+        val next = new TestJob("other", Seq(8L), writer)
+        lanes.submit("other", next)
+        next.future.futureValue
+        // a unique violation leaves the connection usable: the lane gives it back to the pool, which hands it out again
+        writer.batches.asScala.last._2 shouldBe firstBackend
+        rowsOf("other") shouldBe List(8L)
+        dataSource.borrowed.get shouldBe 1
+        dataSource.closed.get shouldBe 0
+      }
     }
   }
 
-  it should "keep its connection after a statement timeout, and fail only the batch that timed out" in {
+  it should "give its connection back after a statement timeout, and fail only the batch that timed out" in {
     val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1) { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val first = new TestJob("pid-timeout", Seq(1L), writer)
-      lanes.submit("pid-timeout", first)
-      first.future.futureValue
-      val firstBackend = writer.batches.asScala.head._2
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid-timeout", Seq(1L), writer)
+        lanes.submit("pid-timeout", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
 
-      // a statement_timeout on the lane's connection, then a batch that sleeps past it: the server cancels it (57014)
-      val slowWriter = new TestWriter(maxBatchWeight = 100) {
-        override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
-          val st = connection.createStatement()
-          try {
-            st.execute("set statement_timeout = '200ms'")
-            super.write(connection, jobs)
-          } finally {
-            // scoped to this batch: the next writes on the connection run without it
-            st.execute("set statement_timeout = 0")
-            st.close()
+        // a statement_timeout on the lane's connection, then a batch that sleeps past it: the server cancels it (57014)
+        val slowWriter = new TestWriter(maxBatchWeight = 100) {
+          override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit = {
+            val st = connection.createStatement()
+            try {
+              st.execute("set statement_timeout = '200ms'")
+              super.write(connection, jobs)
+            } finally {
+              // scoped to this batch: the next writes on the connection run without it
+              st.execute("set statement_timeout = 0")
+              st.close()
+            }
           }
         }
-      }
-      val slow = new TestJob("pid-timeout", Seq(2L), slowWriter, sleepMillis = 2000)
-      lanes.submit("pid-timeout", slow)
-      slow.future.failed.futureValue match {
-        case e: SQLException => e.getSQLState shouldBe "57014"
-        case other           => fail(s"expected a statement timeout, got $other")
-      }
-      rowsOf("pid-timeout") shouldBe List(1L)
+        val slow = new TestJob("pid-timeout", Seq(2L), slowWriter, sleepMillis = 2000)
+        lanes.submit("pid-timeout", slow)
+        slow.future.failed.futureValue match {
+          case e: SQLException => e.getSQLState shouldBe "57014"
+          case other           => fail(s"expected a statement timeout, got $other")
+        }
+        rowsOf("pid-timeout") shouldBe List(1L)
 
-      val next = new TestJob("pid-timeout", Seq(3L), writer)
-      lanes.submit("pid-timeout", next)
-      next.future.futureValue
-      // the same backend: the lane kept its connection, which the next write used
-      slowWriter.attempts.asScala.toList shouldBe List(firstBackend)
-      writer.batches.asScala.last._2 shouldBe firstBackend
-      rowsOf("pid-timeout") shouldBe List(1L, 3L)
-      dataSource.borrowed.get shouldBe 1
-      dataSource.closed.get shouldBe 0
+        val next = new TestJob("pid-timeout", Seq(3L), writer)
+        lanes.submit("pid-timeout", next)
+        next.future.futureValue
+        // the same backend: the lane gave its connection back, and the next write got it again
+        slowWriter.attempts.asScala.toList shouldBe List(firstBackend)
+        writer.batches.asScala.last._2 shouldBe firstBackend
+        rowsOf("pid-timeout") shouldBe List(1L, 3L)
+        dataSource.borrowed.get shouldBe 1
+        dataSource.closed.get shouldBe 0
+      }
     }
   }
-  it should "replace its connection after a connection failure, then write on a fresh one" in {
+  it should "discard its connection after a connection failure, so the next batch writes on a fresh one" in {
     val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1) { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val first = new TestJob("pid-term", Seq(1L), writer)
-      lanes.submit("pid-term", first)
-      first.future.futureValue
-      val firstBackend = writer.batches.asScala.head._2
-      executeSql(s"select pg_terminate_backend($firstBackend)")
-      val failed = new TestJob("pid-term", Seq(2L), writer)
-      lanes.submit("pid-term", failed)
-      failed.future.failed.futureValue shouldBe a[SQLException]
-      val next = new TestJob("pid-term", Seq(3L), writer)
-      lanes.submit("pid-term", next)
-      next.future.futureValue
-      writer.batches.asScala.last._2 should not be firstBackend
-      dataSource.borrowed.get shouldBe 2
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid-term", Seq(1L), writer)
+        lanes.submit("pid-term", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
+        // the backend dies during the batch
+        val dying = new TestWriter(maxBatchWeight = 100) {
+          override def write(connection: Connection, jobs: scala.collection.IndexedSeq[TestJob]): Unit =
+            terminateOwnBackend(connection)
+        }
+        val failed = new TestJob("pid-term", Seq(2L), dying)
+        lanes.submit("pid-term", failed)
+        failed.future.failed.futureValue shouldBe a[SQLException]
+        val next = new TestJob("pid-term", Seq(3L), writer)
+        lanes.submit("pid-term", next)
+        next.future.futureValue
+        writer.batches.asScala.last._2 should not be firstBackend
+        dataSource.borrowed.get shouldBe 2
+        eventually(dataSource.closed.get shouldBe 1)
+      }
     }
   }
 
-  "A pinned connection" should "give its slot back to the pool even when its network timeout cannot be restored" in {
+  "A borrowed connection" should "give its slot back to the pool even when its network timeout cannot be restored" in {
     // Regression: a failing setNetworkTimeout skipped close(), so the connection never went back to the pool
     val dataSource = new CountingDataSource(simple())
     dataSource.failRestoringNetworkTimeout = true
-    val connection =
-      new PinnedConnection(dataSource, pinning().copy(pin = false, networkTimeout = Some(5.seconds)), "t")
+    val connection = new BorrowedConnection(dataSource, ValidationTimeout, Some(5.seconds), "t")
     backendPid(connection.get())
-    connection.afterUse(System.nanoTime())
-    connection.isPinned shouldBe false
+    connection.release()
+    connection.isBorrowed shouldBe false
     dataSource.closed.get shouldBe 1
   }
 
-  it should "fail the jobs when no connection can be borrowed, and write once the database is reachable again" in {
+  "A writer lane" should "fail the jobs when no connection can be borrowed, and write once the database is reachable again" in {
     val reachable = new java.util.concurrent.atomic.AtomicBoolean(false)
     val underlying = simple()
     val flaky = new CountingDataSource(underlying) {
@@ -307,80 +318,9 @@ class WriterLanesSpec extends SimpleSpec {
     }
   }
 
-  it should "check an idle connection every keepalive interval and replace one that died, before the next write" in {
-    val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1, "connection-keepalive-interval = 100ms") { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val first = new TestJob("pid", Seq(1L), writer)
-      lanes.submit("pid", first)
-      first.future.futureValue
-      val firstBackend = writer.batches.asScala.head._2
-
-      val validationsBefore = dataSource.validations.get
-      eventually(dataSource.validations.get should be >= validationsBefore + 2)
-
-      // the connection dies while idle: the keepalive notices it, and the next write does not fail
-      executeSql(s"select pg_terminate_backend($firstBackend)")
-      eventually(dataSource.borrowed.get shouldBe 2)
-      val second = new TestJob("pid", Seq(2L), writer)
-      lanes.submit("pid", second)
-      second.future.futureValue
-      writer.batches.asScala.last._2 should not be firstBackend
-      rowsOf("pid") shouldBe List(1L, 2L)
-    }
-  }
-
-  it should "not check a connection that is busy, so no keepalive round trip runs back to back" in {
-    val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1, "connection-keepalive-interval = 1s") { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val validationsAfterBorrow = {
-        val job = new TestJob("pid", Seq(0L), writer)
-        lanes.submit("pid", job)
-        job.future.futureValue
-        dataSource.validations.get
-      }
-      (1L to 200L).foreach { seq =>
-        val job = new TestJob("pid", Seq(seq), writer)
-        lanes.submit("pid", job)
-        job.future.futureValue
-      }
-      dataSource.validations.get shouldBe validationsAfterBorrow
-    }
-  }
-
-  it should "return a connection pinned for longer than its lifetime to the pool and borrow another one" in {
-    val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1, "max-pinned-connection-lifetime = 300ms") { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      // writes keep coming for a second: the connection is rotated between two of them, after a write
-      val deadline = System.nanoTime() + 1.second.toNanos
-      var seq = 0L
-      while (System.nanoTime() < deadline) {
-        seq += 1
-        val job = new TestJob("pid", Seq(seq), writer)
-        lanes.submit("pid", job)
-        job.future.futureValue
-        Thread.sleep(5)
-      }
-      val backends = writer.batches.asScala.map(_._2).toList
-      backends.distinct.size should be >= 3
-      // each backend served a contiguous run of writes
-      val runs = backends.foldLeft(List.empty[Int])((acc, b) => if (acc.headOption.contains(b)) acc else b :: acc)
-      runs.size shouldBe backends.distinct.size
-      rowsOf("pid") shouldBe (1L to seq).toList
-      // each connection replaced was returned
-      dataSource.closed.get should be >= backends.distinct.size - 1
-
-      // idle, the connection is rotated as well
-      val borrowedBefore = dataSource.borrowed.get
-      eventually(dataSource.borrowed.get should be > borrowedBefore)
-    }
-  }
-
   it should "fail the queued jobs when the lanes are closed" in {
     val dataSource = simple()
-    val lanes = new WriterLanes(dataSource, pinning(), 1, "test")
+    val lanes = new WriterLanes(dataSource, ValidationTimeout, None, 1, "test")
     val writer = new TestWriter(maxBatchWeight = 1)
     val blocker = new TestJob("pid", Seq(1L), writer, sleepMillis = 300)
     lanes.submit("pid", blocker)
@@ -399,31 +339,34 @@ class WriterLanesSpec extends SimpleSpec {
   it should "fail a batch whose answer does not come within the network timeout, then write on a fresh connection" in {
     // Regression: without a network timeout, a statement waiting on a dead socket blocked its lane forever
     val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1, adjust = _.copy(networkTimeout = Some(500.millis))) { lanes =>
-      val writer = new TestWriter(maxBatchWeight = 100)
-      val first = new TestJob("pid", Seq(1L), writer)
-      lanes.submit("pid", first)
-      first.future.futureValue
-      val firstBackend = writer.batches.asScala.head._2
+    withPool(dataSource) { pool =>
+      withLanes(pool, lanes = 1, networkTimeout = Some(500.millis)) { lanes =>
+        val writer = new TestWriter(maxBatchWeight = 100)
+        val first = new TestJob("pid", Seq(1L), writer)
+        lanes.submit("pid", first)
+        first.future.futureValue
+        val firstBackend = writer.batches.asScala.head._2
 
-      // the answer to this one comes after 5 s: the lane gives up after 500 ms
-      val started = System.nanoTime()
-      val stuck = new TestJob("pid", Seq(2L), writer, sleepMillis = 5000)
-      lanes.submit("pid", stuck)
-      stuck.future.failed.futureValue shouldBe a[SQLException]
-      (System.nanoTime() - started).nanos should be < 4.seconds
+        // the answer to this one comes after 5 s: the lane gives up after 500 ms
+        val started = System.nanoTime()
+        val stuck = new TestJob("pid", Seq(2L), writer, sleepMillis = 5000)
+        lanes.submit("pid", stuck)
+        stuck.future.failed.futureValue shouldBe a[SQLException]
+        (System.nanoTime() - started).nanos should be < 4.seconds
 
-      val next = new TestJob("pid", Seq(3L), writer)
-      lanes.submit("pid", next)
-      next.future.futureValue
-      writer.batches.asScala.last._2 should not be firstBackend
-      rowsOf("pid") shouldBe List(1L, 3L)
+        val next = new TestJob("pid", Seq(3L), writer)
+        lanes.submit("pid", next)
+        next.future.futureValue
+        // the connection that timed out was discarded, not given back
+        writer.batches.asScala.last._2 should not be firstBackend
+        rowsOf("pid") shouldBe List(1L, 3L)
+      }
     }
   }
 
-  it should "borrow a connection for each batch and give it back right after when it does not pin connections" in {
+  it should "borrow a connection for each batch and give it back right after" in {
     val dataSource = new CountingDataSource(simple())
-    withLanes(dataSource, lanes = 1, adjust = _.copy(pin = false)) { lanes =>
+    withLanes(dataSource, lanes = 1) { lanes =>
       val writer = new TestWriter(maxBatchWeight = 100)
       // the lane borrows nothing until it writes
       Thread.sleep(200)
@@ -443,16 +386,20 @@ class WriterLanesSpec extends SimpleSpec {
     // Regression: closing joined each lane for 10 s, one after the other, without interrupting their borrows
     val dataSource = new BlockingDataSource(simple())
     dataSource.blocked.set(true)
-    val lanes = new WriterLanes(dataSource, pinning(), 4, "test")
-    eventually(dataSource.waiting.get shouldBe 4)
+    val lanes = new WriterLanes(dataSource, ValidationTimeout, None, 4, "test")
     val writer = new TestWriter(maxBatchWeight = 1)
-    val queued = new TestJob("pid", Seq(1L), writer)
-    lanes.submit("pid", queued)
+    // a write on each lane, each waiting for a connection, and one more queued behind one of them
+    val pids = Iterator.from(1).map(i => s"pid-$i").distinctBy(lanes.laneOf).take(4).toList
+    val waiting = pids.map(pid => new TestJob(pid, Seq(1L), writer))
+    waiting.foreach(job => lanes.submit(job.pid, job))
+    eventually(dataSource.waiting.get shouldBe 4)
+    val queued = new TestJob(pids.head, Seq(2L), writer)
+    lanes.submit(pids.head, queued)
     val started = System.nanoTime()
     lanes.close()
     (System.nanoTime() - started).nanos should be < 5.seconds
     lanes.threads.exists(_.isAlive) shouldBe false
-    queued.future.failed.futureValue shouldBe an[Exception]
+    (queued :: waiting).foreach(_.future.failed.futureValue shouldBe an[Exception])
   }
 
   "Writer lanes' stats" should "count the batches, jobs and weight written, the time busy and the time jobs waited" in {

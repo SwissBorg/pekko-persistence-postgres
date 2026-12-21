@@ -262,15 +262,15 @@ class DatabaseProviderSpec extends SimpleSpec with ClasspathResources {
           shared
         shared.dataSource should be theSameInstanceAs dataSource
         shared.allowShutdown shouldBe false
-        // its pool size unknown, its threads borrow a connection per operation
-        shared.pinsConnections shouldBe false
+        // its pool size unknown
+        shared.poolSize shouldBe None
         shared.readers.run(_.isValid(1)).futureValue shouldBe true
       }
       shared.isClosed shouldBe true
-      // told how many connections it may take, it pins them when asked to
-      withSystemConfig(jndiConfig("maxConnections = 4\n pin-connections = on")) { system =>
+      // told how many connections it may take
+      withSystemConfig(jndiConfig("maxConnections = 4")) { system =>
         val database = DatabaseExtension(system).database(system.settings.config.getConfig("postgres-journal"))
-        (database.poolSize, database.pinsConnections) shouldBe ((Some(4), true))
+        database.poolSize shouldBe Some(4)
       }
     } finally {
       if (previous eq null) System.clearProperty(javax.naming.Context.INITIAL_CONTEXT_FACTORY)

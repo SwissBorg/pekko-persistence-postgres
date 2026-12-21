@@ -18,14 +18,14 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
 
   private lazy val system: ActorSystem = ActorSystem("snapshot-dao-spec")
   private lazy val dataSource = new RecordingDataSource(simple())
-  // One reader pinning its connection: every operation runs on the same connection (the plugin pins connections of a
-  // data source whose size it knows, when asked to)
+  // A pool of one connection: every operation borrows the same connection, and gives it back unless it discards it
+  private lazy val connectionPool = pool(dataSource)
   private lazy val database =
     PostgresDatabase(
-      dataSource,
-      ConfigFactory.parseString("db { reader-threads = 1, maxConnections = 2, pin-connections = on }"),
+      connectionPool,
+      ConfigFactory.parseString("db { reader-threads = 1 }"),
       allowShutdown = true,
-      () => ()
+      () => connectionPool.close()
     )
   private lazy val dao = new ByteArraySnapshotDao(
     database,
@@ -55,7 +55,7 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
   private def sequenceNumbers(pid: String): List[Long] =
     queryLongs(s"select sequence_number from snapshot where persistence_id = '$pid' order by sequence_number")
 
-  /** The statements and transaction controls an operation sent, once its connection is pinned. */
+  /** The statements and transaction controls an operation sent, once the pool's connection is open. */
   private def recordedBy[A](operation: => A): List[String] = {
     dao.latestSnapshot("warm-up").futureValue
     dataSource.clear()
@@ -192,7 +192,7 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
     recordedBy(dao.deleteUpToMaxSequenceNr("p1", 1).futureValue) shouldBe List("prepareStatement")
   }
 
-  it should "run every operation on the reader's pinned connection" in {
+  it should "give the connection back after every operation" in {
     dao.latestSnapshot("p1").futureValue
     val borrowed = dataSource.borrowed.get
     save("p1", 1, 1000)
@@ -201,7 +201,7 @@ class ByteArraySnapshotDaoSpec extends SimpleSpec {
     dataSource.borrowed.get shouldBe borrowed
   }
 
-  it should "fail a load whose snapshot cannot be deserialized, and keep its connection" in {
+  it should "fail a load whose snapshot cannot be deserialized, and give its connection back" in {
     dao.latestSnapshot("p1").futureValue
     val borrowed = dataSource.borrowed.get
     executeSql(

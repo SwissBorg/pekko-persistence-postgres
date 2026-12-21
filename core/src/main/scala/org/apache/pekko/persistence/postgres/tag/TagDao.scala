@@ -23,8 +23,8 @@ trait TagDao {
 }
 
 /** The tags table on the plugin's database. Every call is one statement in auto-commit mode, on one of the database's
-  * reader threads (a pinned connection: no pool borrow, so no validity check after an idle period). In particular
-  * [[findOrInsert]], which resolves a tag used for the first time, is one round trip whether the tag exists or not.
+  * reader threads. In particular [[findOrInsert]], which resolves a tag used for the first time, is one round trip
+  * whether the tag exists or not.
   */
 class SimpleTagDao(database: PostgresDatabase, tagsTableCfg: TagsTableConfiguration) extends TagDao {
   private val queries = new EventTagQueries(tagsTableCfg)

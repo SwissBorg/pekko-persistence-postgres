@@ -22,8 +22,13 @@ latency of every persistence call. What it stores does not change:
    `DatabaseProvider` interface first: see
    [The database provider SPI](#the-database-provider-spi).
 4. If you wrote your own DAO, update its constructor: see [Custom DAOs](#custom-daos).
-5. Check the pool size of each database against the plugin's threads, and whether to pin their connections
-   (`db.pin-connections`, off by default): see [Connections and threads](#connections-and-threads).
+5. Check the pool size of each database against the plugin's threads: see
+   [Connections and threads](#connections-and-threads).
+6. If you ran a 0.10.0 release candidate with `db.pin-connections`, `db.connection-keepalive-interval` or
+   `db.max-pinned-connection-lifetime`, remove them: they no longer exist, and the plugin warns while they are set. The
+   plugin's threads always borrow a connection for each operation; raising HikariCP's
+   `com.zaxxer.hikari.aliveBypassWindowMs` system property skips its validity check after short idle periods instead
+   (see [Connections and threads](docs/deadlocks.md)).
 
 ## Breaking changes
 
@@ -101,8 +106,7 @@ also from the legacy `slick` block, so 0.9.x configurations keep working. Within
   applying, with only the legacy warning to say so.
 - JNDI: the plugins that name the same data source now share one database (its threads, closed when the actor system
   terminates). Unless that data source is a HikariCP pool, set `maxConnections` to the number of connections the
-  plugin may take from it: the plugin's threads then pin them; without it, they borrow a connection for each
-  operation, as in 0.9.x.
+  plugin may take from it: the plugin sizes its writer lanes from it, and warns when its threads may need more.
 - A configuration that names the 0.9.x default provider,
   `database-provider-fqcn = "org.apache.pekko.persistence.postgres.db.DefaultSlickDatabaseProvider"`, gets the new
   `DefaultDatabaseProvider`.
@@ -127,34 +131,26 @@ New keys, all optional (see `reference.conf` and the configuration documentation
 
 | Key | Default | Meaning |
 |---|---|---|
-| `db.pin-connections` | off | the lanes and readers borrow a connection for each operation, as 0.9.x did; on: they keep their connections |
-| `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections), at most the pool minus 1 | writer lanes of the journal |
-| `db.reader-threads` | 8; with pinned connections, at most what the writer lanes leave of the pool | most reader threads, started on demand |
-| `db.connection-keepalive-interval` | 10 s | validity check of an idle pinned connection |
-| `db.max-pinned-connection-lifetime` | 5 min, at most half of `maxLifetime` | a pinned connection is replaced after that long |
+| `db.writer-lanes` | a quarter of the pool, between 2 and 4 (1 for a pool under 4 connections) | writer lanes of the journal |
+| `db.reader-threads` | 8 | most reader threads, started on demand |
 | `db.writer-network-timeout` | 0 (off) | a writer lane gives up on a statement whose answer has not arrived after that long |
 
 ### Connections and threads
 
 Slick ran every statement on its own executor (`numThreads` threads), borrowing a connection from the pool for each
-action. The plugin now owns its threads, which borrow a connection for each batch or read, or, with
-`db.pin-connections = on`, each keep one connection of the pool while the connection is healthy:
+action. The plugin now owns its threads, which borrow a connection for each batch or read and give it back right
+after, as Slick did:
 
 - **Writer lanes** (`db.writer-lanes`): each persistence id writes on one lane, chosen by the hash of the persistence
   id, so the writes of a persistence id are inserted in order. (Pekko keeps one write in flight per persistent actor,
   so this only changes anything when two live actors share a persistence id, which 0.9.x could write in parallel.) A
   lane inserts every write queued on it in one multi-row INSERT in auto-commit mode: one round trip, no transaction. A
-  failed INSERT fails every write of its batch (it is never retried, its outcome being unknown); the lane replaces its
-  connection only after a connection failure, not after a statement that failed on its own (a unique violation, or a
-  statement timeout or cancel, SQLSTATE 57014).
+  failed INSERT fails every write of its batch (it is never retried, its outcome being unknown); the lane discards its
+  connection, rather than give it back to the pool, only after a connection failure, not after a statement that
+  failed on its own (a unique violation, or a statement timeout or cancel, SQLSTATE 57014).
 - **Reader threads** (`db.reader-threads`): replays, highest sequence numbers, snapshots, tag lookups, deletes and the
   read journal's queries. Started on demand. Replayed events and read journal rows are deserialized on the reader
   thread that read them, and a replay's event adapters run there too (0.9.x deserialized on the stream's dispatcher).
-- With `db.pin-connections = on`, a pinned connection skips the pool's validity check on borrow (one round trip once a
-  connection sat idle more than 500 ms). An idle thread checks its connection every `connection-keepalive-interval`,
-  off the critical path, and a connection pinned for longer than `max-pinned-connection-lifetime` goes back to the pool
-  right after its last use, so that rotated credentials (IAM tokens) and failovers are picked up. The pool then never
-  shrinks back to its minimum idle connections: by default the threads borrow and give back, as 0.9.x did.
 
 What to check:
 
@@ -163,25 +159,19 @@ What to check:
   lanes plus readers can exceed the pool (1 lane and 8 readers on a pool of 2, say), a warning is logged once they
   start: beyond the pool they wait for a connection up to `connectionTimeout`, a writer lane's batch included, so set
   `writer-lanes` and `reader-threads` to fit a small pool.
-- Services where the latency of a persist after an idle period matters more than the connections held:
-  `db.pin-connections = on` makes the lanes and readers keep their connections. Back to back and with persists 200 ms
-  apart the latency is the same; after 700 ms idle, a pinned persist skips HikariCP's validity check on borrow, one
-  round trip (see [Connections and threads](docs/deadlocks.md)). Lanes plus readers then pin at most the whole pool
-  (configured `writer-lanes` and `reader-threads` are lowered to fit), a pool of one connection cannot hold a lane and
-  a reader (they borrow per operation then, with a warning), and a pool shared with the application keeps the
-  connections they pinned, even while idle.
+- Services where the latency of a persist after an idle period matters: HikariCP checks a connection idle for more
+  than 500 ms when it hands it out, one round trip. Raising its `com.zaxxer.hikari.aliveBypassWindowMs` system
+  property (for every HikariCP pool of the JVM) skips that check after longer idle periods, with the pool's
+  `keepaliveTime` checking idle connections in the background (see [Connections and threads](docs/deadlocks.md)).
 - A writer lane waits for the outcome of its INSERT, as 0.9.x did, unless `db.writer-network-timeout` is set: then it
-  gives up after that long and replaces its connection, but the INSERT can still commit on the server afterwards,
+  gives up after that long and discards its connection, but the INSERT can still commit on the server afterwards,
   after its writes were reported failed (and the persistent actor may recover without them, then fail its next write on
   a duplicate sequence number). Rely on TCP keepalive and the driver's failure detection to find dead sockets; if you
   set the timeout, keep it above the journal's `circuit-breaker.call-timeout`.
 - Many persistent actors writing at once with `persistAsync` on a small pool: the default of 2 lanes runs fewer INSERTs
   in parallel than the `parallelism` of 0.9.x. In the journal perf specs (100 actors, a pool of 5, local database) 2
   lanes took 20 to 35% longer than 0.9.x on that burst, while 3 or 4 lanes matched or beat it; raise `writer-lanes` if
-  your service has such bursts (each lane takes a connection from the readers).
-- With pinned connections, HikariCP counts a pinned connection as in use: keep `leakDetectionThreshold` at 0, or above
-  `max-pinned-connection-lifetime`, or HikariCP reports every pinned connection as a leak; and keep `maxLifetime` above
-  twice `max-pinned-connection-lifetime` (the pinned lifetime is capped at half of it otherwise).
+  your service has such bursts (each lane may hold a connection while it writes).
 - Snapshots are deserialized on the reader thread that loaded them: a serializer relying on the thread context class
   loader sees that of the thread that started the reader.
 
@@ -316,7 +306,7 @@ A provider is still created by reflection from `pekko-persistence-postgres.datab
 taking the `ActorSystem`, and must be thread safe. It builds a `DataSource` (typically a HikariCP pool) and wraps it:
 
 - `config` is the plugin's configuration: `PostgresDatabase` reads the settings of the plugin's threads from its `db`
-  block (`writer-lanes`, `reader-threads`, `connection-keepalive-interval`, `max-pinned-connection-lifetime`), whatever
+  block (`writer-lanes`, `reader-threads`, `queueSize`, `writer-network-timeout`), whatever
   else the provider reads there.
 - `allowShutdown = true`: the plugin closes the database when it stops, which stops its threads and then calls
   `onClose` (close the pool there). For a pool shared by several plugins, return the same instance with
@@ -346,8 +336,6 @@ the provider must implement `DatabaseProvider`. To port one:
   `Database` or `AsyncExecutor`: the pool's maximum size alone sizes the plugin's threads, and a Slick `numThreads`
   setting is irrelevant to the plugin (`queueSize`, when the plugin's block sets it, bounds the reads waiting for a
   reader thread).
-- With `db.pin-connections = on`, check the pool's `leakDetectionThreshold` (0 or above the pinned lifetime, 5 minutes
-  by default) and `maxLifetime` (above twice the pinned lifetime).
 - Behind a JDBC wrapper (the AWS Advanced JDBC Wrapper, say), the plugin unwraps the wrapper's JDBC objects on hot paths
   (`org.postgresql.jdbc.PgResultSet` to read rows, `org.postgresql.PGStatement` to set INSERT parameters), with a
   fallback to the proxies when unwrapping fails. This relies on the wrapper neither caching nor rebinding statement

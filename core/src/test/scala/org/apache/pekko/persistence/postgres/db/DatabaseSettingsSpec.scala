@@ -21,8 +21,6 @@ class DatabaseSettingsSpec extends SimpleSpec {
         |  poolName = "journal"
         |  writer-lanes = 3
         |  reader-threads = 5
-        |  connection-keepalive-interval = 2s
-        |  max-pinned-connection-lifetime = 1m
         |  properties { reWriteBatchedInserts = true }
         |}
         |""".stripMargin))
@@ -35,8 +33,7 @@ class DatabaseSettingsSpec extends SimpleSpec {
     settings.poolName shouldBe Some("journal")
     settings.writerLanes shouldBe Some(3)
     settings.readerThreads shouldBe Some(5)
-    settings.connectionKeepaliveInterval shouldBe 2.seconds
-    settings.maxPinnedConnectionLifetime shouldBe 1.minute
+    settings.removedKeys shouldBe Nil
     settings.properties shouldBe Map("reWriteBatchedInserts" -> "true")
   }
 
@@ -208,9 +205,6 @@ class DatabaseSettingsSpec extends SimpleSpec {
     val settings = DatabaseSettings(ConfigFactory.empty)
     settings.writerLanes shouldBe None
     settings.readerThreads shouldBe None
-    settings.pinConnections shouldBe false
-    settings.connectionKeepaliveInterval shouldBe DatabaseSettings.DefaultKeepaliveInterval
-    settings.maxPinnedConnectionLifetime shouldBe DatabaseSettings.DefaultMaxPinnedLifetime
     settings.maxConnections shouldBe DatabaseSettings.DefaultMaxConnections
     settings.configuredMaxConnections shouldBe None
     // off by default: an INSERT given up on could still commit after its writes were reported failed
@@ -218,73 +212,30 @@ class DatabaseSettingsSpec extends SimpleSpec {
     settings.readerQueueSize shouldBe DatabaseSettings.DefaultQueueSize
   }
 
-  // A database whose threads pin their connections where the pool allows it, unless told otherwise
-  private def database(dataSource: javax.sql.DataSource, settings: String, pin: Boolean = true): PostgresDatabase =
-    PostgresDatabase(
-      dataSource,
-      ConfigFactory.parseString(s"db { pin-connections = $pin\n $settings }"),
-      allowShutdown = true,
-      () => ()
-    )
+  private def database(dataSource: javax.sql.DataSource, settings: String): PostgresDatabase =
+    PostgresDatabase(dataSource, ConfigFactory.parseString(s"db { $settings }"), allowShutdown = true, () => ())
 
-  "A database" should "borrow a connection per operation by default, whatever the pool size" in {
-    val db =
-      PostgresDatabase(TestDataSources.simple(), ConfigFactory.parseString("db.maxConnections = 6"), true, () => ())
-    db.pinsConnections shouldBe false
-    db.pinning.pin shouldBe false
-    // the readers do not hold connections, so the lanes leave them their default number
-    (db.writerLaneCount, db.readerThreadCount(withLanes = true)) shouldBe ((2, 8))
-  }
-
-  it should "size its lanes and readers from the pool" in {
+  "A database" should "size its lanes from the pool, and run 8 readers unless told otherwise" in {
     def sized(maxConnections: Int, extra: String = "") = {
       val db = database(TestDataSources.simple(), s"maxConnections = $maxConnections\n $extra")
-      db.pinsConnections shouldBe true
-      (db.writerLaneCount, db.readerThreadCount(withLanes = true), db.readerThreadCount(withLanes = false))
+      (db.writerLaneCount, db.readerThreadCount)
     }
-    sized(10) shouldBe ((2, 8, 8))
-    sized(20) shouldBe ((4, 8, 8))
-    sized(5) shouldBe ((2, 3, 5))
-    sized(3) shouldBe ((1, 2, 3))
-    sized(2) shouldBe ((1, 1, 2))
-    sized(10, "writer-lanes = 1\nreader-threads = 6") shouldBe ((1, 6, 6))
+    sized(10) shouldBe ((2, 8))
+    sized(20) shouldBe ((4, 8))
+    sized(5) shouldBe ((2, 8))
+    sized(3) shouldBe ((1, 8))
+    sized(1) shouldBe ((1, 8))
+    sized(10, "writer-lanes = 1\nreader-threads = 6") shouldBe ((1, 6))
+    // configured counts are kept as they are, beyond the pool too: a warning says so once they start
+    sized(10, "writer-lanes = 10\nreader-threads = 20") shouldBe ((10, 20))
   }
 
-  it should "never let its lanes and readers pin more connections than the pool holds" in {
-    // Regression: configured lanes and readers were not checked against the pool size
-    def sized(maxConnections: Int, extra: String) = {
-      val db = database(TestDataSources.simple(), s"maxConnections = $maxConnections\n $extra")
-      (db.writerLaneCount, db.readerThreadCount(withLanes = true), db.readerThreadCount(withLanes = false))
-    }
-    sized(10, "writer-lanes = 10") shouldBe ((9, 1, 8))
-    sized(10, "writer-lanes = 4\nreader-threads = 8") shouldBe ((4, 6, 8))
-    sized(4, "reader-threads = 20") shouldBe ((2, 2, 4))
-  }
-
-  it should "borrow a connection per operation rather than pin one with a pool of one connection" in {
-    // Regression: a pool of one gave a lane and a reader each pinning a connection, so every read waited for the
-    // pool's connectionTimeout and failed
-    val one = database(TestDataSources.simple(), "maxConnections = 1")
-    one.pinsConnections shouldBe false
-    one.pinning.pin shouldBe false
-    one.writerLaneCount shouldBe 1
-  }
-
-  it should "borrow a connection per operation from a data source whose pool size it does not know" in {
+  it should "know the pool size of a data source only when told, or from a HikariCP pool, also wrapped" in {
     // Regression: the pool size of a JNDI data source was taken to be 20
-    val unknown = database(TestDataSources.simple(), "")
-    unknown.poolSize shouldBe None
-    unknown.pinsConnections shouldBe false
-    unknown.pinning.pin shouldBe false
-    // with the number of connections it may take, it pins them
-    val declared = database(TestDataSources.simple(), "maxConnections = 6")
-    (declared.poolSize, declared.pinsConnections) shouldBe ((Some(6), true))
-  }
-
-  it should "read the pool size of a HikariCP pool, also through a data source wrapping it" in {
+    database(TestDataSources.simple(), "").poolSize shouldBe None
+    database(TestDataSources.simple(), "maxConnections = 6").poolSize shouldBe Some(6)
     val hikari = new com.zaxxer.hikari.HikariDataSource()
     hikari.setMaximumPoolSize(3)
-    hikari.setMaxLifetime(120000L)
     val wrapper = new CountingDataSource(TestDataSources.simple()) {
       override def unwrap[T](iface: Class[T]): T =
         if (iface.isInstance(hikari)) iface.cast(hikari) else super.unwrap(iface)
@@ -293,21 +244,17 @@ class DatabaseSettingsSpec extends SimpleSpec {
     try {
       val direct = database(hikari, "maxConnections = 50")
       (direct.poolSize, direct.writerLaneCount) shouldBe ((Some(3), 1))
-      val wrapped = database(wrapper, "")
-      (wrapped.poolSize, wrapped.pinsConnections) shouldBe ((Some(3), true))
-      // a pinned connection goes back to the pool within half of its maximum lifetime
-      wrapped.pinning.maxLifetime shouldBe 1.minute
+      database(wrapper, "").poolSize shouldBe Some(3)
     } finally hikari.close()
   }
 
-  it should "lower the readers' limit when its writer lanes start after them" in {
-    val db = database(TestDataSources.simple(), "maxConnections = 4")
-    try {
-      db.readers.maxThreads shouldBe 4
-      db.writerLanes.size shouldBe 2
-      db.readers.maxThreads shouldBe 2
-      db.readerThreadCount shouldBe 2
-    } finally db.close()
+  it should "warn once that the settings of pinned connections no longer exist" in {
+    val removed = databaseWarnings(
+      createAndClose("db { maxConnections = 4, pin-connections = on, max-pinned-connection-lifetime = 1m }")
+    ).filter(_.contains("no longer read"))
+    removed should have size 1
+    removed.head should include("pin-connections, max-pinned-connection-lifetime are no longer read")
+    databaseWarnings(createAndClose("db.maxConnections = 4")).filter(_.contains("no longer read")) shouldBe empty
   }
 
   "The legacy fallback" should "be absent without a slick block, and for a shared database" in {
@@ -400,6 +347,12 @@ class DatabaseSettingsSpec extends SimpleSpec {
     fallback.keysUnused shouldBe Nil
   }
 
+  it should "report the removed settings of pinned connections as unused in slick.db" in {
+    val fallback =
+      DatabaseSettings(ConfigFactory.parseString("db.url = a, slick.db { pin-connections = on }")).legacyFallback.get
+    (fallback.keysRead, fallback.keysUnused) shouldBe ((Nil, List("slick.db.pin-connections")))
+  }
+
   // The warnings PostgresDatabase logs while `f` runs, whatever the test logging configuration filters
   private def databaseWarnings(f: => Unit): List[String] = {
     import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
@@ -463,8 +416,6 @@ class DatabaseSettingsSpec extends SimpleSpec {
     oversubscribed("db { maxConnections = 10, writer-lanes = 2 }") shouldBe empty
     oversubscribed("db { maxConnections = 10 }") shouldBe empty
     oversubscribed("db { maxConnections = 8 }", withLanes = false) shouldBe empty
-    // pinned threads are capped at the pool instead
-    oversubscribed("db { maxConnections = 10, writer-lanes = 4, pin-connections = on }") shouldBe empty
   }
 
   "A database's stats" should "report no lanes and the readers at zero before they start, without starting them" in {

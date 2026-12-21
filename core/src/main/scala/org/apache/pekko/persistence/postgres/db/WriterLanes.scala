@@ -7,6 +7,7 @@ import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import javax.sql.DataSource
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 /** Writes the batches of a [[WriterLanes]] lane. Jobs of the same writer instance that are queued one behind the other
@@ -57,20 +58,22 @@ abstract class LaneJob {
 
 /** The journal's writer lanes.
   *
-  * A lane is one thread with one pooled connection pinned to it while it is healthy (see [[PinnedConnection]]). Jobs
-  * are routed to a lane by a key, the persistence id, so that the writes of one persistence id run one after the other,
-  * in submission order. A lane takes the first pending job, drains the jobs queued behind it for the same writer up to
-  * the writer's batch weight, writes them all at once (for the journal: one multi-row INSERT in auto-commit mode, a
-  * single round trip), then completes every job of the batch, on the lane thread.
+  * A lane is one thread that borrows a pooled connection for each batch and gives it back right after (see
+  * [[BorrowedConnection]]). Jobs are routed to a lane by a key, the persistence id, so that the writes of one
+  * persistence id run one after the other, in submission order. A lane takes the first pending job, drains the jobs
+  * queued behind it for the same writer up to the writer's batch weight, writes them all at once (for the journal: one
+  * multi-row INSERT in auto-commit mode, a single round trip), then completes every job of the batch, on the lane
+  * thread.
   *
   * On any failure of a batch, every job of the batch fails (a write whose outcome is unknown is never retried); after a
-  * connection failure, the connection is discarded and a fresh one is borrowed right away, before the next batch. With
-  * a network timeout (`db.writer-network-timeout`, off by default), a statement whose answer does not arrive in time is
-  * such a failure, at the price of an INSERT that may still commit after its writes were reported failed.
+  * connection failure, the connection is discarded, so the next batch gets another one. With a network timeout
+  * (`db.writer-network-timeout`, off by default), a statement whose answer does not arrive in time is such a failure,
+  * at the price of an INSERT that may still commit after its writes were reported failed.
   */
 final class WriterLanes private[db] (
     dataSource: DataSource,
-    pinning: PinningSettings,
+    validationTimeout: FiniteDuration,
+    networkTimeout: Option[FiniteDuration],
     laneCount: Int,
     name: String
 ) extends AutoCloseable {
@@ -156,7 +159,7 @@ final class WriterLanes private[db] (
         queueWaitNanos,
         rejected.get()
       )
-    private val pinned = new PinnedConnection(dataSource, pinning, thread.getName)
+    private val connection = new BorrowedConnection(dataSource, validationTimeout, networkTimeout, thread.getName)
 
     def submit(job: LaneJob): Unit =
       if (!running) job.fail(stopped())
@@ -175,24 +178,21 @@ final class WriterLanes private[db] (
     private def stopped() = new IllegalStateException(s"${thread.getName} is stopped")
 
     override def run(): Unit = {
-      try pinned.ensureQuietly()
-      catch { case t: Throwable => log.error(s"${thread.getName} failed to borrow its connection", t) }
       while (running) {
         // Nothing may end the thread while the lanes run: the jobs routed to it would wait forever
         try {
           val first =
-            try queue.poll(pinned.nanosUntilMaintenance(System.nanoTime()), TimeUnit.NANOSECONDS)
+            try queue.take()
             catch { case _: InterruptedException => null }
-          if (first eq null) pinned.maintain(System.nanoTime())
-          else if (first ne StopSignal) writeBatch(first)
+          if ((first ne null) && (first ne StopSignal)) writeBatch(first)
         } catch {
           case t: Throwable =>
-            log.error(s"${thread.getName} failed to maintain its connection, it borrows another one", t)
-            pinned.discard()
+            log.error(s"${thread.getName} failed after a batch, it discards its connection", t)
+            connection.discard()
         }
       }
       failQueued()
-      pinned.release()
+      connection.release()
     }
 
     private def writeBatch(first: LaneJob): Unit = {
@@ -223,29 +223,26 @@ final class WriterLanes private[db] (
       inFlightJobs = batch.length
       var failed = false
       try {
-        writer.writeJobs(pinned.get(), batch)
-        val now = System.nanoTime()
+        writer.writeJobs(connection.get(), batch)
         i = 0
         while (i < batch.length) {
           batch(i).succeed()
           i += 1
         }
-        // Rotating a connection pinned for too long happens now, after the write, not before the next one
-        pinned.afterUse(now)
+        // Given back once the jobs completed, so that returning it to the pool never delays them
+        connection.release()
       } catch {
         case t: Throwable =>
           // The batch failed unless every job of it succeeded: a writer may throw after the write, once they all did
           failed = !batch.forall(_.hasSucceeded)
           // Fatal errors included: a job left uncompleted would leave its persistent actor waiting forever
           batch.foreach(_.fail(t))
-          if (pinned.isPinned) {
+          if (connection.isBorrowed) {
             // A statement that failed on its own leaves the connection usable (an INSERT over several statements rolls
-            // back and restores auto-commit): the lane replaces it only after a connection failure or a fatal error,
+            // back and restores auto-commit): the lane discards it only after a connection failure or a fatal error,
             // or when a transaction was left open
-            if (DbErrors.mustReplaceConnection(t) || !inAutoCommit(pinned.get())) {
-              pinned.discard()
-              pinned.ensureQuietly()
-            } else pinned.afterUse(System.nanoTime())
+            if (DbErrors.mustReplaceConnection(t) || !inAutoCommit(connection.get())) connection.discard()
+            else connection.release()
           }
           if (!NonFatal(t)) log.error(s"${thread.getName} failed a batch with a fatal error", t)
       } finally {
