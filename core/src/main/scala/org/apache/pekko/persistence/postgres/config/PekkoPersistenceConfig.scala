@@ -203,9 +203,10 @@ object ReadJournalConfig {
   private val PartitionSizeKey = "tables.journal.partitions.size"
   private val DefaultJournalKey = "pekko.persistence.journal.plugin"
 
-  /** The read journal's configuration with the partition size of the journal at `writePluginId` in `systemConfig` when
-    * it sets none itself: its partition windows then count in the partitions of the journal it reads. An empty
-    * `writePluginId` is the default journal, as Pekko resolves it for the event adapters.
+  /** The read journal's configuration with the partition size of the journal at `writePluginId` when it sets none
+    * itself: its partition windows then count in the partitions of the journal it reads. As Pekko resolves the write
+    * plugin for the event adapters, the journal is looked up in `config`, then in `systemConfig`, and an empty
+    * `writePluginId` is the default journal.
     */
   def withWritePluginPartitionSize(config: Config, systemConfig: Config, writePluginId: String): Config = {
     val journalId =
@@ -214,8 +215,11 @@ object ReadJournalConfig {
       else ""
     val journalPartitionSize = s"$journalId.$PartitionSizeKey"
     // An empty id would make a path that starts with a dot, which hasPath refuses
-    if (config.hasPath(PartitionSizeKey) || journalId.isEmpty || !systemConfig.hasPath(journalPartitionSize)) config
-    else config.withValue(PartitionSizeKey, systemConfig.getValue(journalPartitionSize))
+    if (config.hasPath(PartitionSizeKey) || journalId.isEmpty) config
+    else
+      Seq(config, systemConfig)
+        .find(_.hasPath(journalPartitionSize))
+        .fold(config)(journals => config.withValue(PartitionSizeKey, journals.getValue(journalPartitionSize)))
   }
 }
 

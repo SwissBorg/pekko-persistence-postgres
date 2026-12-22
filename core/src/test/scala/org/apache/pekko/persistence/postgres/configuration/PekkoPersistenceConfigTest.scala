@@ -235,6 +235,21 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     partitionSize("") shouldBe 10000000
   }
 
+  it should "take the read journal's partition size from a write plugin in its own config first" in {
+    val system = ConfigFactory.parseString("""
+        |my-journal.tables.journal.partitions.size = 5000
+        |""".stripMargin)
+    def partitionSize(readJournal: String, writePluginId: String) =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(ConfigFactory.parseString(readJournal), system, writePluginId)
+      ).partitionsConfig.size
+    // as Pekko resolves the write plugin for the event adapters: a journal configured at runtime is only there
+    partitionSize("runtime-journal.tables.journal.partitions.size = 700", "runtime-journal") shouldBe 700
+    partitionSize("my-journal.tables.journal.partitions.size = 700", "my-journal") shouldBe 700
+    // there without a size: the ActorSystem's
+    partitionSize("my-journal.dao = some-dao", "my-journal") shouldBe 5000
+  }
+
   it should "parse SnapshotConfig" in {
     val cfg = new SnapshotConfig(ConfigFactory.empty)
     val databaseSettings = DatabaseSettings(ConfigFactory.empty)
