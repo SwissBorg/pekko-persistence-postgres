@@ -161,6 +161,7 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.journalTableConfiguration.columnNames.tags shouldBe "tags"
 
     cfg.daoConfig.logicalDelete shouldBe true
+    cfg.daoConfig.replayPartitionWindows shouldBe Vector(2, 16)
 
     cfg.tagsConfig.cacheTtl should equal(1.hour)
     cfg.tagsConfig.insertionRetryAttempts shouldBe 1
@@ -169,6 +170,84 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.tagsTableConfiguration.schemaName should not be defined
     cfg.tagsTableConfiguration.columnNames.id shouldBe "id"
     cfg.tagsTableConfiguration.columnNames.name shouldBe "name"
+  }
+
+  it should "parse the replay partition windows, and refuse windows that are not positive and increasing" in {
+    def windows(value: String) =
+      new JournalConfig(ConfigFactory.parseString(s"replayPartitionWindows = $value")).daoConfig.replayPartitionWindows
+    windows("[1, 4, 32]") shouldBe Vector(1, 4, 32)
+    windows("[]") shouldBe Vector.empty
+    an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
+    an[IllegalArgumentException] should be thrownBy windows("[4, 4]")
+    // set to nothing, not absent: no windows
+    windows("null") shouldBe Vector.empty
+    new JournalConfig(ConfigFactory.empty).daoConfig.replayPartitionWindows shouldBe Vector(2, 16)
+    an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
+  }
+
+  it should "parse the read journal's partition windows, and refuse windows that are not positive and increasing" in {
+    def windows(value: String) =
+      new ReadJournalConfig(ConfigFactory.parseString(s"partition-windows = $value")).partitionWindows
+    windows("[1, 4, 32]") shouldBe Vector(1, 4, 32)
+    windows("[]") shouldBe Vector.empty
+    windows("null") shouldBe Vector.empty
+    new ReadJournalConfig(ConfigFactory.empty).partitionWindows shouldBe Vector(2, 16)
+    an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
+    an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
+  }
+
+  it should "take the read journal's partition size from its write plugin when it sets none" in {
+    val system = ConfigFactory
+      .parseString("""
+          |my-journal.tables.journal.partitions.size = 5000
+          |postgres-read-journal.write-plugin = my-journal
+          |""".stripMargin)
+      .withFallback(ConfigFactory.load())
+    def partitionSize(readJournal: Config, writePluginId: String = "my-journal") =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(readJournal, system, writePluginId)
+      ).partitionsConfig.size
+    // the write plugin named, not postgres-journal
+    partitionSize(system.getConfig("postgres-read-journal")) shouldBe 5000
+    // its own size first
+    partitionSize(
+      ConfigFactory
+        .parseString("tables.journal.partitions.size = 300")
+        .withFallback(system.getConfig("postgres-read-journal"))
+    ) shouldBe 300
+    // a write plugin without the key: the default
+    partitionSize(system.getConfig("postgres-read-journal"), "unknown-journal") shouldBe 10000000
+  }
+
+  it should "take the read journal's partition size from the default journal when its write plugin is empty" in {
+    val readJournal = ConfigFactory.parseString("""write-plugin = "" """)
+    def partitionSize(system: String) =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(readJournal, ConfigFactory.parseString(system), "")
+      ).partitionsConfig.size
+    // as Pekko resolves an empty plugin id for the event adapters
+    partitionSize("""
+        |pekko.persistence.journal.plugin = my-journal
+        |my-journal.tables.journal.partitions.size = 5000
+        |""".stripMargin) shouldBe 5000
+    // no default journal either: the default size
+    partitionSize("""pekko.persistence.journal.plugin = "" """) shouldBe 10000000
+    partitionSize("") shouldBe 10000000
+  }
+
+  it should "take the read journal's partition size from a write plugin in its own config first" in {
+    val system = ConfigFactory.parseString("""
+        |my-journal.tables.journal.partitions.size = 5000
+        |""".stripMargin)
+    def partitionSize(readJournal: String, writePluginId: String) =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(ConfigFactory.parseString(readJournal), system, writePluginId)
+      ).partitionsConfig.size
+    // as Pekko resolves the write plugin for the event adapters: a journal configured at runtime is only there
+    partitionSize("runtime-journal.tables.journal.partitions.size = 700", "runtime-journal") shouldBe 700
+    partitionSize("my-journal.tables.journal.partitions.size = 700", "my-journal") shouldBe 700
+    // there without a size: the ActorSystem's
+    partitionSize("my-journal.dao = some-dao", "my-journal") shouldBe 5000
   }
 
   it should "parse SnapshotConfig" in {
@@ -201,6 +280,8 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     cfg.pluginConfig.dao shouldBe "org.apache.pekko.persistence.postgres.query.dao.FlatReadJournalDao"
     cfg.refreshInterval shouldBe 1.second
     cfg.maxBufferSize shouldBe 500
+    cfg.partitionWindows shouldBe Vector(2, 16)
+    cfg.partitionsConfig.size shouldBe 10000000
 
     cfg.journalTableConfiguration.tableName shouldBe "journal"
     cfg.journalTableConfiguration.schemaName shouldBe None

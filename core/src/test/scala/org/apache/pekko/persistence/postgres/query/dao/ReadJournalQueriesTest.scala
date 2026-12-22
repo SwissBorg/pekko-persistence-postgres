@@ -41,6 +41,14 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
       s"""select $rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? order by "sequence_number" limit ?"""
   }
 
+  it should "create SQL query for messagesInWindowQuery" in {
+    queries().messagesInWindowQuery shouldBe
+      s"""select $rowColumns from "journal" where "persistence_id" = ? and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? and "ordering" <= ? order by "sequence_number" limit ?"""
+    queries(includeDeleted = false).messagesInWindowQuery should include(
+      """from "journal" where "deleted" = false and "persistence_id" = ? and"""
+    )
+  }
+
   it should "create SQL query for eventsByTag" in {
     queries().eventsByTag shouldBe
       // the ordering window in parentheses, as 0.9.x (Slick) wrote it: the statement keeps its pganalyze fingerprint
@@ -98,5 +106,7 @@ class ReadJournalQueriesTest extends AnyFlatSpec with Matchers {
     q.orderingByOrdering shouldBe
       """select "ord" from "my_schema"."my_journal" where "ord" > ? order by "ord" limit ?"""
     q.maxOrdering shouldBe """select max("ord") from "my_schema"."my_journal""""
+    q.messagesInWindowQuery shouldBe
+      s"""select $columns from "my_schema"."my_journal" where "pid" = ? and "seq_nr" >= ? and "seq_nr" <= ? and "ord" >= ? and "ord" <= ? order by "seq_nr" limit ?"""
   }
 }

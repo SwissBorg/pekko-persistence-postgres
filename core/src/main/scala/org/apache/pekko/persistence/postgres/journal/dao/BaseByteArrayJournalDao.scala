@@ -49,6 +49,18 @@ trait BaseByteArrayJournalDao
     */
   protected def minOrderingFromMetadata: Boolean = false
 
+  /** The windows, in partitions back from a persistence id's last event, a replay reads first, narrowest first (see
+    * [[Replay]]): none but in the partitioned layout with the journal metadata table.
+    */
+  protected def replayPartitionWindows: Vector[Int] = Vector.empty
+
+  /** The orderings per partition of the [[replayPartitionWindows]]. */
+  protected def replayPartitionSize: Long = 0L
+
+  // The windows' bounds need the journal metadata row and a partition size, which a DAO may override apart
+  private lazy val replayWindows =
+    if (minOrderingFromMetadata && replayPartitionSize > 0L) replayPartitionWindows else Vector.empty
+
   // The journal metadata rows of the recoveries between their highest sequence number read and their replay
   private lazy val replayMetadata = new ReplayMetadataCache(ReplayMetadataCache.DefaultSlotCount)
 
@@ -223,13 +235,32 @@ trait BaseByteArrayJournalDao
     * deserializes the events and calls the callback as it reads them. The next batch is queued when one completes (the
     * reader that ran it usually runs the next), so that a long replay leaves room to the reads queued meanwhile.
     *
-    * With [[minOrderingFromMetadata]], the batches bound `ordering` from below with the persistence id's `min_ordering`
-    * from its journal metadata row, as a parameter, as 0.9.x did with the `min_ordering` it looked up first: Postgres
-    * then leaves the partitions below it out of the plan and opens and locks only the others. Computed in the
-    * statement, in a subquery, the bound would only let Postgres skip them as it runs the statement, after opening and
-    * locking every partition and index (see [[JournalStatements.prepareCustomPlanned]]). The row is the one the
-    * recovery's highest sequence number read looked up just before, when [[ReplayMetadataCache]] still holds it, or
-    * else the first batch looks it up. Without a row, the bound is `Long.MinValue`.
+    * With [[replayPartitionWindows]], a batch first reads only the last partitions of the persistence id's events (see
+    * [[JournalStatements.replayedMessagesInWindowSql]]), so that replaying the events after a snapshot does not reach
+    * back to the persistence id's first event. A window may leave events out: those whose `ordering` is below it, which
+    * happens when the events to replay span more partitions, or when `ordering` does not grow with the sequence number
+    * (two live actors that shared the persistence id, or events copied into the journal in another order). So a batch
+    * only delivers the events that follow the last one delivered without a gap: those are the events the statement
+    * without window reads first, in the same order. At a gap, or when the events stop short of the batch's last
+    * sequence number, the batch leaves the other events of the window (Postgres has sent them) and reads on from there:
+    * with the next wider window if this one delivered no event, otherwise, as in the end, with the statement without
+    * window, which also delivers across the gaps of the persistence id itself (rejected writes, deleted events). A
+    * window that delivered an event usually holds all the later ones, so that a wider one would miss the same; the
+    * statement without window cannot be spared, as only it tells such a gap from an event below the windows.
+    *
+    * The next batch reads the window that delivered the last event, or, after the statement without window, the
+    * narrowest one that holds the last event's `ordering`: none while the events are below the windows, so that a
+    * replay of old events does not pay the windows' statements on every batch, nor once they are beyond the row's
+    * `max_ordering`. Whichever it reads, the replay delivers what the statement without window does.
+    *
+    * The bounds of the windows, and that of the statement without window (the persistence id's `min_ordering`), come
+    * from the persistence id's journal metadata row as parameters, so that Postgres leaves the partitions outside them
+    * out of the plan and opens and locks only the others: computed in the statement, they would only let Postgres skip
+    * the others when it runs it, after opening and locking every partition and index (see
+    * [[JournalStatements.prepareCustomPlanned]]). The row is the one the recovery's highest sequence number read looked
+    * up just before, when [[ReplayMetadataCache]] still holds it, or else the first batch looks it up. Without a row,
+    * the replay reads without window. The bounds are as old as the row: events written since may be beyond them, which
+    * the replay reads on at, as at any event a window leaves out.
     */
   final private class Replay(
       persistenceId: String,
@@ -243,9 +274,11 @@ trait BaseByteArrayJournalDao
     // next one publishes them to the reader that takes it
     private var from = fromSequenceNr
     private var remaining = max
-    // The persistence id's journal metadata row, which bounds `min_ordering`: for the first batch
+    // The index in replayWindows of the window a batch reads first; replayWindows.length: none
+    private var window = 0
+    // The persistence id's journal metadata row, which bounds the windows and `min_ordering`: for the first batch
     private var metadataRead = !minOrderingFromMetadata
-    private var lowestOrdering = Long.MinValue
+    private var metadata: Option[JournalStatements.JournalMetadata] = None
 
     def start(): Future[Unit] = {
       readNextBatch()
@@ -268,25 +301,67 @@ trait BaseByteArrayJournalDao
     // Reads one batch; true when there may be more to read
     override def apply(connection: Connection): Boolean = {
       val limit = math.min(replayBatchSize.toLong, remaining)
+      // The last event of the batch, if the persistence id has no gap from `from` on
+      val end = if (toSequenceNr - from < limit) toSequenceNr else from + limit - 1
+      var count = 0L
       if (!metadataRead) {
-        val metadata =
-          replayMetadata.take(persistenceId).getOrElse(statements.journalMetadata(connection, persistenceId))
-        lowestOrdering = metadata.fold(Long.MinValue)(_.minOrdering)
+        metadata = replayMetadata.take(persistenceId).getOrElse(statements.journalMetadata(connection, persistenceId))
+        // Without a row, nothing bounds a window
+        if (metadata.isEmpty) window = replayWindows.length
         metadataRead = true
       }
-      val count =
-        if (!minOrderingFromMetadata)
-          statements.foreachReplayed(connection, persistenceId, from, toSequenceNr, limit)(deliver)
-        else
-          statements.foreachReplayedFromOrdering(connection, persistenceId, from, toSequenceNr, limit, lowestOrdering)(
+      while (window < replayWindows.length && from <= end) {
+        val row = metadata.get
+        val delivered = statements.foreachReplayedInWindow(
+          connection,
+          persistenceId,
+          from,
+          end,
+          limit - count,
+          windowStart(row, replayWindows(window)),
+          row.maxOrdering
+        ) { (sequenceNr, message, eventMetadata) =>
+          // At a gap, the events in between may be below the window
+          if (sequenceNr != from) false
+          else {
+            deliver(sequenceNr, message, eventMetadata)
+            true
+          }
+        }
+        count += delivered
+        if (from <= end) window = if (delivered > 0) replayWindows.length else window + 1
+      }
+      if (from <= end && !minOrderingFromMetadata)
+        count += statements.foreachReplayed(connection, persistenceId, from, toSequenceNr, limit - count)(deliver)
+      else if (from <= end) {
+        val lowest = metadata.fold(Long.MinValue)(_.minOrdering)
+        val read =
+          statements.foreachReplayedFromOrdering(connection, persistenceId, from, toSequenceNr, limit - count, lowest)(
             deliver
           )
+        count += read.count
+        metadata.foreach(row => window = windowOf(row, read.lastOrdering))
+      }
       remaining -= count
       count == limit && remaining > 0L && from <= toSequenceNr
     }
 
-    private def deliver(sequenceNr: Long, message: Array[Byte], metadata: String): Unit = {
-      deserializeReplayed(persistenceId, sequenceNr, message, metadata) match {
+    // The lowest ordering of a window: the start of the partition of the persistence id's last event, `partitions` - 1
+    // partitions back, not below its first event
+    private def windowStart(row: JournalStatements.JournalMetadata, partitions: Int): Long =
+      math.max(row.minOrdering, (row.maxOrdering / replayPartitionSize - (partitions - 1)) * replayPartitionSize)
+
+    // The index of the narrowest window that holds an ordering with events of the persistence id after it;
+    // replayWindows.length: none
+    private def windowOf(row: JournalStatements.JournalMetadata, ordering: Long): Int = {
+      val narrowest =
+        if (ordering >= row.maxOrdering) -1
+        else replayWindows.indexWhere(partitions => ordering >= windowStart(row, partitions))
+      if (narrowest < 0) replayWindows.length else narrowest
+    }
+
+    private def deliver(sequenceNr: Long, message: Array[Byte], eventMetadata: String): Unit = {
+      deserializeReplayed(persistenceId, sequenceNr, message, eventMetadata) match {
         case Success(repr) => callback(repr)
         case Failure(e)    => throw e
       }

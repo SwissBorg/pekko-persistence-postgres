@@ -7,8 +7,10 @@ import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 import org.postgresql.PGStatement
 import org.postgresql.jdbc.PgResultSet
+import org.slf4j.LoggerFactory
 
 import java.sql.{Connection, PreparedStatement, ResultSet}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
 
 /** The journal's statements, other than its INSERT ([[JournalRowsInsert]]), as SQL texts over the configured tables,
@@ -115,12 +117,28 @@ final class JournalStatements(
     * `ordering` bounded from below by a parameter: a replay's bound from the journal metadata row it read, the
     * persistence id's `min_ordering`. Unlike the subquery of [[messagesMinOrderingBoundedSql]], a parameter is known
     * when Postgres plans a custom plan, so that the plan leaves out the partitions below it and the statement opens and
-    * locks only the others (see [[BaseByteArrayJournalDao]]).
+    * locks only the others (see [[BaseByteArrayJournalDao]]). It also selects `ordering`, which tells a replay whether
+    * its next events are in a window.
     */
   val replayedMessagesFromOrderingSql: Sql =
-    sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
+    sql"select $replayedColumns, ${quote(columns.ordering)} from $journal " ++
+      sql"where $persistenceId = ? and $deleted = false " ++
       sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and ${quote(columns.ordering)} >= ? " ++
       sql"order by $sequenceNumber limit ?"
+
+  /** `persistence_id, from sequence number, to sequence number, lowest ordering, highest ordering, limit`:
+    * [[replayedMessagesSql]] with `ordering` bounded to a window of the partitions of the persistence id's last events:
+    * from the start of the partition of its `max_ordering`, some partitions back (not below its `min_ordering`), up to
+    * its `max_ordering`. The bounds are parameters, so that a custom plan leaves out the partitions outside the window,
+    * however old the persistence id, and the statement opens and locks only those in it. Events below the window are
+    * left out, which the replay checks for (see [[BaseByteArrayJournalDao]]).
+    */
+  val replayedMessagesInWindowSql: Sql = {
+    val ordering = quote(columns.ordering)
+    sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
+      sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and $ordering >= ? and $ordering <= ? " ++
+      sql"order by $sequenceNumber limit ?"
+  }
 
   /** `persistence_id, to sequence number`: marks the events of a persistence id up to a sequence number as deleted
     * (logical deletion).
@@ -198,8 +216,10 @@ final class JournalStatements(
     try {
       ps.setString(1, persistenceId)
       val rs = ps.executeQuery()
-      try if (rs.next()) Some(JournalMetadata(rs.getLong(1), rs.getLong(2), rs.getLong(3))) else None
-      finally rs.close()
+      try {
+        val row = driverResultSet(rs)
+        if (row.next()) Some(JournalMetadata(row.getLong(1), row.getLong(2), row.getLong(3))) else None
+      } finally rs.close()
     } finally ps.close()
   }
 
@@ -234,6 +254,9 @@ final class JournalStatements(
 
   /** As [[foreachReplayed]], with `ordering` bounded from below by `lowestOrdering`
     * ([[replayedMessagesFromOrderingSql]]).
+    *
+    * @return
+    *   the number of rows read and the `ordering` of the last one
     */
   def foreachReplayedFromOrdering(
       connection: Connection,
@@ -242,7 +265,7 @@ final class JournalStatements(
       toSequenceNr: Long,
       limit: Long,
       lowestOrdering: Long
-  )(f: (Long, Array[Byte], String) => Unit): Int = {
+  )(f: (Long, Array[Byte], String) => Unit): ReplayedRows = {
     val ps = prepareCustomPlanned(connection, replayedMessagesFromOrderingSql)
     try {
       ps.setString(1, persistenceId)
@@ -250,7 +273,46 @@ final class JournalStatements(
       ps.setLong(3, toSequenceNr)
       ps.setLong(4, lowestOrdering)
       ps.setLong(5, limit)
-      readRows(ps.executeQuery())(replayedRow(f))
+      val readReplayed = replayedRow(f)
+      var lastOrdering = Long.MinValue
+      val count = readRows(ps.executeQuery()) { rs =>
+        readReplayed(rs)
+        lastOrdering = rs.getLong(4)
+      }
+      ReplayedRows(count, lastOrdering)
+    } finally ps.close()
+  }
+
+  /** As [[foreachReplayed]], with `ordering` from `lowestOrdering` to `highestOrdering`
+    * ([[replayedMessagesInWindowSql]]). Hands the rows to `f` until it returns false, and leaves the rest unread.
+    *
+    * @return
+    *   the number of rows `f` accepted
+    */
+  def foreachReplayedInWindow(
+      connection: Connection,
+      persistenceId: String,
+      fromSequenceNr: Long,
+      toSequenceNr: Long,
+      limit: Long,
+      lowestOrdering: Long,
+      highestOrdering: Long
+  )(f: (Long, Array[Byte], String) => Boolean): Int = {
+    val ps = prepareCustomPlanned(connection, replayedMessagesInWindowSql)
+    try {
+      ps.setString(1, persistenceId)
+      ps.setLong(2, fromSequenceNr)
+      ps.setLong(3, toSequenceNr)
+      ps.setLong(4, lowestOrdering)
+      ps.setLong(5, highestOrdering)
+      ps.setLong(6, limit)
+      val rs = ps.executeQuery()
+      try {
+        val rows = driverResultSet(rs)
+        var accepted = 0
+        while (rows.next() && f(rows.getLong(1), rows.getBytes(2), rows.getString(3))) accepted += 1
+        accepted
+      } finally rs.close()
     } finally ps.close()
   }
 
@@ -344,6 +406,9 @@ private[postgres] object JournalStatements {
   /** A persistence id's row in the journal metadata table. */
   final case class JournalMetadata(maxSequenceNr: Long, minOrdering: Long, maxOrdering: Long)
 
+  /** The number of rows a replay statement read, and the `ordering` of the last one (`Long.MinValue` without rows). */
+  final case class ReplayedRows(count: Int, lastOrdering: Long)
+
   /** Prepares a statement that the driver sends unnamed, so that Postgres plans it on every execution with the values
     * of its parameters (a custom plan). Once the driver prepares a statement on the server (after its
     * `prepareThreshold` executions, 5 by default), Postgres may switch to a generic plan, planned without the values:
@@ -351,13 +416,32 @@ private[postgres] object JournalStatements {
     * Postgres opens and locks them all on every execution before leaving out those outside the bounds. Parsing the
     * statement on every execution costs little next to planning it, which a custom plan does anyway. Postgres still
     * uses a generic plan when `plan_cache_mode` forces it.
+    *
+    * A connection whose statements do not unwrap to the driver's keeps the driver's default: the results are the same,
+    * the locks are not, so the first such statement logs a warning.
     */
   def prepareCustomPlanned(connection: Connection, sql: Sql): PreparedStatement = {
     val ps = Jdbc.prepare(connection, sql)
     try ps.unwrap(classOf[PGStatement]).setPrepareThreshold(0)
-    catch { case NonFatal(_) => () }
+    catch {
+      case NonFatal(e) =>
+        if (notUnwrappedLogged.compareAndSet(false, true))
+          log.warn(
+            "The statements of this connection ({}) do not unwrap to org.postgresql.PGStatement, so prepareThreshold " +
+              "cannot be set to 0 on those that read the partitions of a persistence id: Postgres may plan them " +
+              "generically and lock every partition of the journal on each execution. Set prepareThreshold=0 on the " +
+              "connection to avoid it. Logged once.",
+            connection.getClass.getName,
+            e
+          )
+    }
     ps
   }
+
+  private val log = LoggerFactory.getLogger(classOf[JournalStatements])
+
+  // Whether the warning of prepareCustomPlanned was logged
+  private[dao] val notUnwrappedLogged = new AtomicBoolean(false)
 
   /** The driver's own result set under the proxies of the pool and of a JDBC wrapper, to read the rows of a result the
     * driver has fetched whole (no fetch size, auto-commit): reading them involves no round trip, so nothing the proxies

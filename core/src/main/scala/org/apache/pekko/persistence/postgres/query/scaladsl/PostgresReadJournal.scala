@@ -47,9 +47,9 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
 
   implicit val ec: ExecutionContext = system.dispatcher
   implicit val mat: Materializer = SystemMaterializer(system).materializer
-  val readJournalConfig = new ReadJournalConfig(config)
-
   private val writePluginId = config.getString("write-plugin")
+  val readJournalConfig =
+    new ReadJournalConfig(ReadJournalConfig.withWritePluginPartitionSize(config, system.settings.config, writePluginId))
   // If 'config' is empty, or if the plugin reference is not found, then the write plugin will be resolved from the
   // ActorSystem configuration. Otherwise, it will be resolved from the provided 'config'.
   private val eventAdapters = Persistence(system).adaptersFor(writePluginId, config)

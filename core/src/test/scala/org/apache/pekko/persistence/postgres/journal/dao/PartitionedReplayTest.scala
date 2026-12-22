@@ -18,9 +18,9 @@ import scala.collection.immutable.Seq
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** The replays of the partitioned layout with the journal metadata table, which bound `ordering` from below with the
-  * persistence id's `min_ordering`, a parameter. Partitions of 10 orderings, so that a few hundred events span tens of
-  * them.
+/** The replays of the partitioned layout with the journal metadata table and without replay windows, which bound
+  * `ordering` from below with the persistence id's `min_ordering`, a parameter (the windows are
+  * [[PartitionedReplayWindowTest]]'s). Partitions of 10 orderings, so that a few hundred events span tens of them.
   */
 class PartitionedReplayTest
     extends SharedActorSystemTestSpec(
@@ -29,7 +29,8 @@ class PartitionedReplayTest
         "postgres-journal.replayBatchSize" -> ConfigValueFactory.fromAnyRef(3),
         // few partitions created ahead of the writes
         "postgres-journal.batchSize" -> ConfigValueFactory.fromAnyRef(4),
-        "postgres-journal.tables.journal.partitions.size" -> ConfigValueFactory.fromAnyRef(10)
+        "postgres-journal.tables.journal.partitions.size" -> ConfigValueFactory.fromAnyRef(10),
+        "postgres-journal.replayPartitionWindows" -> ConfigValueFactory.fromIterable(List.empty[Int].asJava)
       )
     ) {
   implicit override val patienceConfig: PatienceConfig = PatienceConfig(timeout = 30.seconds)

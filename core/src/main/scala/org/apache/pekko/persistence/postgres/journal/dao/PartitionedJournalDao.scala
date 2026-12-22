@@ -21,7 +21,8 @@ import scala.util.control.NonFatal
   * that a write normally finds its partitions and the INSERT is all it sends (see [[OrderingPartitions]]).
   *
   * With `use-journal-metadata`, reading events bounds `ordering` with the persistence id's `min_ordering` in the
-  * journal metadata table, in the same statement (see [[JournalStatements]]).
+  * journal metadata table, in the same statement (see [[JournalStatements]]), and a replay reads the last partitions of
+  * the persistence id's events first (`replayPartitionWindows`, see [[BaseByteArrayJournalDao]]).
   */
 class PartitionedJournalDao(database: PostgresDatabase, journalConfig: JournalConfig, serialization: Serialization)(
     implicit
@@ -30,6 +31,11 @@ class PartitionedJournalDao(database: PostgresDatabase, journalConfig: JournalCo
 ) extends FlatJournalDao(database, journalConfig, serialization) {
 
   override protected def minOrderingFromMetadata: Boolean = journalConfig.useJournalMetadata
+
+  override protected def replayPartitionWindows: Vector[Int] =
+    if (journalConfig.useJournalMetadata) journalConfig.daoConfig.replayPartitionWindows else Vector.empty
+
+  override protected def replayPartitionSize: Long = journalConfig.partitionsConfig.size.toLong
 
   private val partitions = new OrderingPartitions(journalConfig, database.writerLaneCount, logger)
 
