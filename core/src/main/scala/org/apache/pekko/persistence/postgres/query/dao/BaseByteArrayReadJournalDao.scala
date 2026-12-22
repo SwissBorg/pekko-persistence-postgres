@@ -217,8 +217,8 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       }
       while (!complete && window < partitionWindows.size) {
         val row = metadata.get
-        val events =
-          readWindow(connection, persistenceId, next, toSequenceNr, max - count, row, partitionWindows(window))
+        // Up to `end`: the events beyond it could only follow a gap, where the window stops
+        val events = readWindow(connection, persistenceId, next, end, max - count, row, partitionWindows(window))
         delivered ++= events
         next += events.size
         count += events.size
