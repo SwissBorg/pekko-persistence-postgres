@@ -29,6 +29,8 @@ latency of every persistence call. What it stores does not change:
    plugin's threads always borrow a connection for each operation; raising HikariCP's
    `com.zaxxer.hikari.aliveBypassWindowMs` system property skips its validity check after short idle periods instead
    (see [Connections and threads](docs/deadlocks.md)).
+7. If you archive partitions with `scripts/archivisation`, run `2-select-partitions-to-detach.sql` again to replace the
+   procedure in your database: the previous one writes persistence ids unescaped into the SQL it runs.
 
 ## Breaking changes
 
