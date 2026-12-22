@@ -224,9 +224,10 @@ What to check:
   there, then every partition from `min_ordering` as before (`replayPartitionWindows`, `[]` to replay as 0.9.x did).
   The events delivered are the same: a replay only delivers the events that follow the last one delivered without a
   gap in the sequence numbers, which are those the statement without window reads first, and reads on with the next
-  window from the first missing one. A persistence id whose `ordering` does not grow with the sequence number (0.9.x
-  wrote the batches of one persistence id in parallel) or whose sequence numbers have gaps (rejected writes, deleted
-  events) replays correctly, at the cost of one statement per window that misses.
+  window from the first missing one. A persistence id whose `ordering` does not grow with the sequence number (two live
+  actors that shared it, or events copied into the journal in another order) or whose sequence numbers have gaps
+  (rejected writes, deleted events) replays correctly. Each window that misses costs one statement, and the rows it
+  returned after the gap: Postgres sends them, up to `replayBatchSize`, and the replay leaves them.
 - The bounds of those replays are parameters: the persistence id's journal metadata row, which the highest sequence
   number read of the recovery looked up just before (or, when the replay does not find it, a lookup in its first
   batch), gives the windows and the `min_ordering` of the statement without window. Postgres then plans each
@@ -242,7 +243,7 @@ What to check:
   `PartitionedReadJournalDao` and `use-journal-metadata`) read windows of partitions the same way
   (`postgres-read-journal.partition-windows`, `[]` to read as 0.9.x did), with the bounds as parameters too. A batch
   reads the persistence id's journal metadata row first (the journal's statement), unless an earlier batch of the
-  query read it and the query has not gone past its highest sequence number, as the events up to it lie within its
+  query read it and the batch ends within its highest sequence number, as the events up to it lie within its
   orderings. That number tells the end of the events: when the events read stop below it, the window missed some;
   when the query is past it, there is nothing to read, so a poll of a live query that finds no new event is one
   statement, the journal metadata row's, and one that finds new events two. The row also replaces the lookup of
@@ -252,6 +253,13 @@ What to check:
   `min_ordering`, one statement each, as in 0.9.x. The statements of the windows and from `min_ordering` are sent
   unnamed, as the replays' are: 0.9.x left the driver to prepare its statement from `min_ordering` on the server after
   5 executions on a connection, and Postgres could then plan it generically and lock every partition.
+- With windows, the read journal takes `max_sequence_number` for the end of the events of a persistence id, where 0.9.x
+  only used the row's `min_ordering`: a row behind the journal hides the events above it from
+  `eventsByPersistenceId` and `currentEventsByPersistenceId`. The trigger of the schema updates the row in the
+  transaction of each insert, so it never is, unless the journal was written with the trigger disabled, or the table
+  was filled once and has no trigger. Check it before upgrading, or set `partition-windows = []`. A persistence id
+  without a row is read from the journal alone. The orderings of a row must bound its events too: `min_ordering` at or
+  below the first one's, `max_ordering` at or above it.
 - Snapshots: loads and deletes honour the lower bounds of the selection criteria (`minSequenceNr`, `minTimestamp`).
   0.9.x ignored them: a delete with a lower bound also deleted the snapshots below it, and a load could return one
   below it. Criteria without a lower bound behave and run as before: recovery (`SnapshotSelectionCriteria.Latest`)
