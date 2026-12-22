@@ -179,6 +179,9 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     windows("[]") shouldBe Vector.empty
     an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
     an[IllegalArgumentException] should be thrownBy windows("[4, 4]")
+    // set to nothing, not absent: no windows
+    windows("null") shouldBe Vector.empty
+    new JournalConfig(ConfigFactory.empty).daoConfig.replayPartitionWindows shouldBe Vector(2, 16)
     an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
   }
 
@@ -187,6 +190,8 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
       new ReadJournalConfig(ConfigFactory.parseString(s"partition-windows = $value")).partitionWindows
     windows("[1, 4, 32]") shouldBe Vector(1, 4, 32)
     windows("[]") shouldBe Vector.empty
+    windows("null") shouldBe Vector.empty
+    new ReadJournalConfig(ConfigFactory.empty).partitionWindows shouldBe Vector(2, 16)
     an[IllegalArgumentException] should be thrownBy windows("[0, 4]")
     an[IllegalArgumentException] should be thrownBy windows("[8, 2]")
   }
@@ -212,6 +217,22 @@ class PekkoPersistenceConfigTest extends AnyFlatSpec with Matchers with OptionVa
     ) shouldBe 300
     // a write plugin without the key: the default
     partitionSize(system.getConfig("postgres-read-journal"), "unknown-journal") shouldBe 10000000
+  }
+
+  it should "take the read journal's partition size from the default journal when its write plugin is empty" in {
+    val readJournal = ConfigFactory.parseString("""write-plugin = "" """)
+    def partitionSize(system: String) =
+      new ReadJournalConfig(
+        ReadJournalConfig.withWritePluginPartitionSize(readJournal, ConfigFactory.parseString(system), "")
+      ).partitionsConfig.size
+    // as Pekko resolves an empty plugin id for the event adapters
+    partitionSize("""
+        |pekko.persistence.journal.plugin = my-journal
+        |my-journal.tables.journal.partitions.size = 5000
+        |""".stripMargin) shouldBe 5000
+    // no default journal either: the default size
+    partitionSize("""pekko.persistence.journal.plugin = "" """) shouldBe 10000000
+    partitionSize("") shouldBe 10000000
   }
 
   it should "parse SnapshotConfig" in {

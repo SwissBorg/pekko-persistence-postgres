@@ -124,12 +124,14 @@ class BaseByteArrayJournalDaoConfig(config: Config) {
       s"${replayPartitionWindows.mkString("[", ",", "]")})"
 }
 
-/** Reads a list of partition windows: positive and increasing, `[2, 16]` when the key is absent. */
+/** Reads a list of partition windows: positive and increasing, `[2, 16]` when the key is absent, none when it is null.
+  */
 private[config] object PartitionWindows {
   def apply(config: Config, key: String): Vector[Int] = {
     val windows =
-      if (config.hasPath(key)) config.getIntList(key).asScala.map(_.intValue).toVector
-      else Vector(2, 16)
+      if (!config.hasPathOrNull(key)) Vector(2, 16)
+      else if (config.getIsNull(key)) Vector.empty
+      else config.getIntList(key).asScala.map(_.intValue).toVector
     require(
       windows.forall(_ > 0) && windows.zip(windows.drop(1)).forall(_ < _),
       s"$key must be positive and increasing, not ${windows.mkString("[", ", ", "]")}"
@@ -199,14 +201,21 @@ case class JournalSequenceRetrievalConfig(
 
 object ReadJournalConfig {
   private val PartitionSizeKey = "tables.journal.partitions.size"
+  private val DefaultJournalKey = "pekko.persistence.journal.plugin"
 
   /** The read journal's configuration with the partition size of the journal at `writePluginId` in `systemConfig` when
-    * it sets none itself: its partition windows then count in the partitions of the journal it reads.
+    * it sets none itself: its partition windows then count in the partitions of the journal it reads. An empty
+    * `writePluginId` is the default journal, as Pekko resolves it for the event adapters.
     */
   def withWritePluginPartitionSize(config: Config, systemConfig: Config, writePluginId: String): Config = {
-    val writePluginPartitionSize = s"$writePluginId.$PartitionSizeKey"
-    if (config.hasPath(PartitionSizeKey) || !systemConfig.hasPath(writePluginPartitionSize)) config
-    else config.withValue(PartitionSizeKey, systemConfig.getValue(writePluginPartitionSize))
+    val journalId =
+      if (writePluginId.nonEmpty) writePluginId
+      else if (systemConfig.hasPath(DefaultJournalKey)) systemConfig.getString(DefaultJournalKey)
+      else ""
+    val journalPartitionSize = s"$journalId.$PartitionSizeKey"
+    // An empty id would make a path that starts with a dot, which hasPath refuses
+    if (config.hasPath(PartitionSizeKey) || journalId.isEmpty || !systemConfig.hasPath(journalPartitionSize)) config
+    else config.withValue(PartitionSizeKey, systemConfig.getValue(journalPartitionSize))
   }
 }
 
