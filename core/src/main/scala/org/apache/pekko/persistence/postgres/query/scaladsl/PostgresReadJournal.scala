@@ -288,14 +288,16 @@ class PostgresReadJournal(config: Config, configPath: String)(implicit val syste
   }
 
   def currentEventsByTag(tag: String, offset: Long): Source[EventEnvelope, NotUsed] = {
+    // Lazy: each run of the Source reads where the journal ends, rather than all of them ending where it ended when the
+    // Source was created
     Source
-      .futureSource(
+      .lazyFutureSource { () =>
         readJournalDao
           .maxJournalSequence()
           .map { maxOrderingInDb =>
             eventsByTag(tag, offset, terminateAfterOffset = Some(maxOrderingInDb))
           }(ExecutionContext.parasitic)
-      )
+      }
       .mapMaterializedValue(_ => NotUsed)
   }
 
