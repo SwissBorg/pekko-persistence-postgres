@@ -42,10 +42,11 @@ class PartitionedReadJournalDao(
         _.getLong(1)
       )
 
-  override protected val partitionWindows: Vector[Int] =
-    if (readJournalConfig.useJournalMetadata) readJournalConfig.partitionWindows else Vector.empty
-
   private val partitionSize: Long = readJournalConfig.partitionsConfig.size.toLong
+
+  override protected val partitionWindows: Vector[Int] =
+    if (readJournalConfig.useJournalMetadata && partitionSize > 0L) readJournalConfig.partitionWindows
+    else Vector.empty
 
   // The window's bounds as parameters (see ReadJournalQueries.messagesInWindowQuery): from the start of the partition
   // of the persistence id's last event, `partitions` - 1 partitions back, not below its first event, up to its last
@@ -60,13 +61,18 @@ class PartitionedReadJournalDao(
   ): Vector[JournalRow] = {
     val lowest =
       math.max(metadata.minOrdering, (metadata.maxOrdering / partitionSize - (partitions - 1)) * partitionSize)
-    customPlannedQuery(connection, queries.messagesInWindowQuery) { ps =>
+    var next = fromSequenceNr
+    customPlannedQueryWhile(connection, queries.messagesInWindowQuery) { ps =>
       ps.setString(1, persistenceId)
       ps.setLong(2, fromSequenceNr)
       ps.setLong(3, toSequenceNr)
       ps.setLong(4, lowest)
       ps.setLong(5, metadata.maxOrdering)
       ps.setLong(6, max)
+    } { event =>
+      val follows = event.sequenceNumber == next
+      next += 1
+      follows
     }
   }
 }

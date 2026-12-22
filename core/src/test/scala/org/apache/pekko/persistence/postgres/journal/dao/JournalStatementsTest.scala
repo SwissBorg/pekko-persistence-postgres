@@ -2,8 +2,12 @@ package org.apache.pekko.persistence.postgres.journal.dao
 
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.persistence.postgres.config.JournalConfig
+import org.apache.pekko.persistence.postgres.db.Sql.sql
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.sql.{Connection, PreparedStatement, SQLException}
 
 class JournalStatementsTest extends AnyFlatSpec with Matchers {
 
@@ -13,6 +17,44 @@ class JournalStatementsTest extends AnyFlatSpec with Matchers {
     new JournalStatements(cfg.journalTableConfiguration, cfg.journalMetadataTableConfiguration, false, false)
 
   private val columns = """"ordering", "deleted", "persistence_id", "sequence_number", "message", "tags", "metadata""""
+
+  // A connection whose statements hide the driver's
+  private def opaqueConnection(): Connection = {
+    def proxy[A](interface: Class[A])(call: Method => AnyRef): A =
+      interface.cast(
+        Proxy.newProxyInstance(
+          getClass.getClassLoader,
+          Array[Class[?]](interface),
+          new InvocationHandler {
+            override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = call(method)
+          }
+        )
+      )
+    val statement = proxy(classOf[PreparedStatement])(_ => throw new SQLException("not a wrapper"))
+    proxy(classOf[Connection])(_ => statement)
+  }
+
+  "Preparing a statement for custom plans" should "warn once when the statement does not unwrap to the driver's" in {
+    import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
+    import ch.qos.logback.classic.spi.ILoggingEvent
+    import ch.qos.logback.core.read.ListAppender
+    val logger = org.slf4j.LoggerFactory.getLogger(classOf[JournalStatements]).asInstanceOf[LogbackLogger]
+    val appender = new ListAppender[ILoggingEvent]
+    appender.start()
+    val level = logger.getLevel
+    logger.setLevel(Level.WARN)
+    logger.addAppender(appender)
+    JournalStatements.notUnwrappedLogged.set(false)
+    try {
+      val connection = opaqueConnection()
+      (1 to 3).foreach(_ => JournalStatements.prepareCustomPlanned(connection, sql"select 1") should not be null)
+      appender.list.size shouldBe 1
+      appender.list.get(0).getFormattedMessage should include("prepareThreshold")
+    } finally {
+      logger.detachAppender(appender)
+      logger.setLevel(level)
+    }
+  }
 
   "The journal statements" should "read the highest sequence number of a persistence id" in {
     statements().highestSequenceNrSql shouldBe

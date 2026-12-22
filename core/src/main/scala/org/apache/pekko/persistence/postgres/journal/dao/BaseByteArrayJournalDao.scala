@@ -57,7 +57,9 @@ trait BaseByteArrayJournalDao
   /** The orderings per partition of the [[replayPartitionWindows]]. */
   protected def replayPartitionSize: Long = 0L
 
-  private lazy val replayWindows = replayPartitionWindows
+  // The windows' bounds need the journal metadata row and a partition size, which a DAO may override apart
+  private lazy val replayWindows =
+    if (minOrderingFromMetadata && replayPartitionSize > 0L) replayPartitionWindows else Vector.empty
 
   // The journal metadata rows of the recoveries between their highest sequence number read and their replay
   private lazy val replayMetadata = new ReplayMetadataCache(ReplayMetadataCache.DefaultSlotCount)
@@ -237,9 +239,10 @@ trait BaseByteArrayJournalDao
     * [[JournalStatements.replayedMessagesInWindowSql]]), so that replaying the events after a snapshot does not reach
     * back to the persistence id's first event. A window may leave events out: those whose `ordering` is below it, which
     * happens when the events to replay span more partitions, or when `ordering` does not grow with the sequence number
-    * (0.9.x wrote the batches of one persistence id in parallel). So a batch only delivers the events that follow the
-    * last one delivered without a gap: those are the events the statement without window reads first, in the same
-    * order. At a gap, or when the events stop short of the batch's last sequence number, the batch reads on from there
+    * (two live actors that shared the persistence id, or events copied into the journal in another order). So a batch
+    * only delivers the events that follow the last one delivered without a gap: those are the events the statement
+    * without window reads first, in the same order. At a gap, or when the events stop short of the batch's last
+    * sequence number, the batch leaves the other events of the window (Postgres has sent them) and reads on from there
     * with the next wider window, then with the statement without window, which also delivers across the gaps of the
     * persistence id itself (rejected writes, deleted events). The window only widens for the rest of the replay. Either
     * way the replay delivers what the statement without window does.
@@ -311,11 +314,11 @@ trait BaseByteArrayJournalDao
           limit - count,
           windowStart(row, replayWindows(window)),
           row.maxOrdering
-        ) { (sequenceNr, message, metadata) =>
+        ) { (sequenceNr, message, eventMetadata) =>
           // At a gap, the events in between may be below the window
           if (sequenceNr != from) false
           else {
-            deliver(sequenceNr, message, metadata)
+            deliver(sequenceNr, message, eventMetadata)
             true
           }
         }

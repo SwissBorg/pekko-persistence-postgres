@@ -18,7 +18,7 @@ import org.apache.pekko.persistence.postgres.tag.TagIdResolver
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.Source
 
-import java.sql.{Connection, PreparedStatement}
+import java.sql.{Connection, PreparedStatement, ResultSet}
 import scala.collection.immutable.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
@@ -64,7 +64,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     Source
       .lazyFuture { () =>
         readers.run { connection =>
-          Jdbc.query(connection, queries.allPersistenceIdsDistinct)(_.setLong(1, max))(_.getString(1))
+          query(connection, queries.allPersistenceIdsDistinct)(_.setLong(1, max))(_.getString(1))
         }
       }
       .mapConcat(identity)
@@ -97,7 +97,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
   private def readEventsByTagId(tagId: Int, offset: Long, maxOffset: Long): Future[Seq[Try[(PersistentRepr, Long)]]] =
     readers.run { connection =>
-      val rows = Jdbc.query(connection, queries.eventsByTag) { ps =>
+      val rows = query(connection, queries.eventsByTag) { ps =>
         RowCodecs.setTags(ps, 1, tagId :: Nil)
         ps.setLong(2, offset)
         ps.setLong(3, maxOffset)
@@ -112,7 +112,10 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       max: Long
   ): Source[Try[(PersistentRepr, Long)], NotUsed] =
     Source
-      .lazyFuture(() => readMessagesBatch(persistenceId, fromSequenceNr, toSequenceNr, max, Position.Start))
+      .lazyFuture(() =>
+        // From the first event at the earliest: a window would take the sequence numbers below 1 for missing events
+        readMessagesBatch(persistenceId, math.max(1L, fromSequenceNr), toSequenceNr, max, Position.Start)
+      )
       .mapConcat(_._1)
 
   /** The events of a persistence id, `batchSize` at a time: one query per batch, as many as needed, then (with a
@@ -167,16 +170,18 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   /** One batch of the events of a persistence id on a reader, and where the next batch reads.
     *
     * With partition windows, the batch bounds them with the persistence id's journal metadata row (see
-    * [[windowMetadata]]). It reads the row first unless the query has one from an earlier batch and has not read past
-    * its highest sequence number: the events up to that one were stored when the row was read, inside its orderings. A
-    * batch beyond the persistence id's highest sequence number (or `toSequenceNr`) then stops there, without reading
-    * events: one statement for a poll that finds no new event. The batch reads the window of [[Position.window]] (see
-    * [[readWindow]]), and only delivers the events that follow the last one delivered without a gap: those are the
-    * first events the query without window would return, as a persistence id's sequence numbers are unique. It stops
-    * there when the batch is full, or when the next sequence number is beyond the row's highest one or `toSequenceNr`:
-    * no event is left out then. Otherwise (a gap, or fewer events than the highest sequence number promises) it reads
-    * on from the first missing event with the next window, then with the statement bounded by the persistence id's
-    * lowest ordering, which also crosses the persistence id's own gaps.
+    * [[windowMetadata]]). It reads the row first unless the query has one from an earlier batch and the batch ends
+    * within its highest sequence number: the events up to that one were stored when the row was read, inside its
+    * orderings. A batch that could read past it reads the row again, so that it also delivers the events written since
+    * and does not take the row's last event for the end of the events. A batch beyond the persistence id's highest
+    * sequence number (or `toSequenceNr`) stops there, without reading events: one statement for a poll that finds no
+    * new event. The batch reads the window of [[Position.window]] (see [[readWindow]]), which only returns the events
+    * that follow the last one delivered without a gap: those are the first events the query without window would
+    * return, as a persistence id's sequence numbers are unique. It stops there when the batch is full, or when the next
+    * sequence number is beyond the row's highest one or `toSequenceNr`: no event is left out then. Otherwise (a gap, or
+    * fewer events than the highest sequence number promises) it reads on from the first missing event with the next
+    * window, then with the statement bounded by the persistence id's lowest ordering, which also crosses the
+    * persistence id's own gaps.
     */
   private def readMessagesBatch(
       persistenceId: String,
@@ -195,7 +200,9 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       var metadata = position.metadata
       var metadataRead = false
       var complete = false
-      if (window < partitionWindows.size && metadata.forall(next > _.maxSequenceNr)) {
+      // The last sequence number the batch can deliver, without overflow: `max` may be Long.MaxValue
+      val end = if (toSequenceNr - next < max) toSequenceNr else next + max - 1
+      if (window < partitionWindows.size && metadata.forall(end > _.maxSequenceNr)) {
         metadata = windowMetadata(connection, persistenceId)
         metadataRead = true
         metadata match {
@@ -210,17 +217,11 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
       }
       while (!complete && window < partitionWindows.size) {
         val row = metadata.get
-        val rows =
-          readWindow(connection, persistenceId, next, toSequenceNr, max - count, row, partitionWindows(window)).iterator
-        var contiguous = true
-        while (contiguous && rows.hasNext) {
-          val event = rows.next()
-          if (event.sequenceNumber == next) {
-            delivered += event
-            next += 1
-            count += 1
-          } else contiguous = false
-        }
+        val events =
+          readWindow(connection, persistenceId, next, toSequenceNr, max - count, row, partitionWindows(window))
+        delivered ++= events
+        next += events.size
+        count += events.size
         complete = count == max || next > math.min(toSequenceNr, row.maxSequenceNr)
         if (!complete) {
           window += 1
@@ -254,7 +255,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
   ): Vector[JournalRow] =
     minOrdering match {
       case None =>
-        Jdbc.query(connection, queries.messagesQuery) { ps =>
+        query(connection, queries.messagesQuery) { ps =>
           setMessagesParameters(ps, persistenceId, fromSequenceNr, toSequenceNr)
           ps.setLong(4, max)
         }(RowCodecs.readJournalRow)
@@ -272,18 +273,43 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     */
   protected def customPlannedQuery(connection: Connection, sql: Sql)(
       setParameters: PreparedStatement => Unit
-  ): Vector[JournalRow] = {
-    val ps = JournalStatements.prepareCustomPlanned(connection, sql)
+  ): Vector[JournalRow] =
+    customPlannedQueryWhile(connection, sql)(setParameters)(_ => true)
+
+  /** As [[customPlannedQuery]], up to the first row that `accept` refuses, which is left out: the rows after it are not
+    * decoded, though the driver has fetched them.
+    */
+  protected def customPlannedQueryWhile(connection: Connection, sql: Sql)(
+      setParameters: PreparedStatement => Unit
+  )(accept: JournalRow => Boolean): Vector[JournalRow] =
+    readRows(JournalStatements.prepareCustomPlanned(connection, sql))(setParameters)(RowCodecs.readJournalRow)(accept)
+
+  // As Jdbc.query, which reads the rows through the proxies of the pool
+  private def query[A](connection: Connection, sql: Sql)(setParameters: PreparedStatement => Unit)(
+      readRow: ResultSet => A
+  ): Vector[A] =
+    readRows(Jdbc.prepare(connection, sql))(setParameters)(readRow)(_ => true)
+
+  // Runs and closes a prepared statement. Its rows, up to the first one `accept` refuses, are read from the driver's
+  // own result set (see JournalStatements.driverResultSet): a batch of events is up to hundreds of rows of 7 columns.
+  private def readRows[A](ps: PreparedStatement)(setParameters: PreparedStatement => Unit)(readRow: ResultSet => A)(
+      accept: A => Boolean
+  ): Vector[A] =
     try {
       setParameters(ps)
       val rs = ps.executeQuery()
       try {
-        val rows = Vector.newBuilder[JournalRow]
-        while (rs.next()) rows += RowCodecs.readJournalRow(rs)
+        val driverRows = JournalStatements.driverResultSet(rs)
+        val rows = Vector.newBuilder[A]
+        var accepted = true
+        while (accepted && driverRows.next()) {
+          val row = readRow(driverRows)
+          accepted = accept(row)
+          if (accepted) rows += row
+        }
         rows.result()
       } finally rs.close()
     } finally ps.close()
-  }
 
   // The persistence id and sequence number range, the first parameters of the queries of the events of a persistence id
   private def setMessagesParameters(
@@ -316,7 +342,9 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
     journalStatements.journalMetadata(connection, persistenceId)
 
   /** On a reader thread: the events of a persistence id in a window of the last `partitions` partitions of its events,
-    * as its journal metadata row bounds them, by sequence number, at most `max`. Only called with [[partitionWindows]].
+    * as its journal metadata row bounds them, by sequence number, at most `max`. Only the events from `fromSequenceNr`
+    * on that follow each other without a gap: the result stops at the first sequence number missing from the window.
+    * Only called with [[partitionWindows]].
     */
   protected[dao] def readWindow(
       connection: Connection,
@@ -336,7 +364,7 @@ trait BaseByteArrayReadJournalDao extends ReadJournalDao {
 
   private def readOrderings(offset: Long, limit: Long): Future[Seq[Long]] =
     readers.run { connection =>
-      Jdbc.query(connection, queries.orderingByOrdering) { ps =>
+      query(connection, queries.orderingByOrdering) { ps =>
         ps.setLong(1, offset)
         ps.setLong(2, limit)
       }(_.getLong(1))

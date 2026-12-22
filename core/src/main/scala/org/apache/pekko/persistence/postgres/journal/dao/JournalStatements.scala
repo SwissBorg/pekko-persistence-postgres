@@ -7,8 +7,10 @@ import org.apache.pekko.persistence.postgres.db.{Jdbc, RowCodecs, Sql}
 import org.apache.pekko.persistence.postgres.db.Sql.{++, identifier as quote, qualified, sql}
 import org.postgresql.PGStatement
 import org.postgresql.jdbc.PgResultSet
+import org.slf4j.LoggerFactory
 
 import java.sql.{Connection, PreparedStatement, ResultSet}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
 
 /** The journal's statements, other than its INSERT ([[JournalRowsInsert]]), as SQL texts over the configured tables,
@@ -212,8 +214,10 @@ final class JournalStatements(
     try {
       ps.setString(1, persistenceId)
       val rs = ps.executeQuery()
-      try if (rs.next()) Some(JournalMetadata(rs.getLong(1), rs.getLong(2), rs.getLong(3))) else None
-      finally rs.close()
+      try {
+        val row = driverResultSet(rs)
+        if (row.next()) Some(JournalMetadata(row.getLong(1), row.getLong(2), row.getLong(3))) else None
+      } finally rs.close()
     } finally ps.close()
   }
 
@@ -398,13 +402,32 @@ private[postgres] object JournalStatements {
     * Postgres opens and locks them all on every execution before leaving out those outside the bounds. Parsing the
     * statement on every execution costs little next to planning it, which a custom plan does anyway. Postgres still
     * uses a generic plan when `plan_cache_mode` forces it.
+    *
+    * A connection whose statements do not unwrap to the driver's keeps the driver's default: the results are the same,
+    * the locks are not, so the first such statement logs a warning.
     */
   def prepareCustomPlanned(connection: Connection, sql: Sql): PreparedStatement = {
     val ps = Jdbc.prepare(connection, sql)
     try ps.unwrap(classOf[PGStatement]).setPrepareThreshold(0)
-    catch { case NonFatal(_) => () }
+    catch {
+      case NonFatal(e) =>
+        if (notUnwrappedLogged.compareAndSet(false, true))
+          log.warn(
+            "The statements of this connection ({}) do not unwrap to org.postgresql.PGStatement, so prepareThreshold " +
+              "cannot be set to 0 on those that read the partitions of a persistence id: Postgres may plan them " +
+              "generically and lock every partition of the journal on each execution. Set prepareThreshold=0 on the " +
+              "connection to avoid it. Logged once.",
+            connection.getClass.getName,
+            e
+          )
+    }
     ps
   }
+
+  private val log = LoggerFactory.getLogger(classOf[JournalStatements])
+
+  // Whether the warning of prepareCustomPlanned was logged
+  private[dao] val notUnwrappedLogged = new AtomicBoolean(false)
 
   /** The driver's own result set under the proxies of the pool and of a JDBC wrapper, to read the rows of a result the
     * driver has fetched whole (no fetch size, auto-commit): reading them involves no round trip, so nothing the proxies

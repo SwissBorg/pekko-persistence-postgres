@@ -366,6 +366,20 @@ class PartitionedReplayWindowTest
     }
   }
 
+  it should "replay without windows in a DAO whose windows lack the journal metadata bounds or a partition size" in {
+    val pid = s"custom-${UUID.randomUUID()}"
+    write(pid, (1L to 5L).toList)
+    val withoutBounds = new PartitionedJournalDao(database, journalConfig, serialization) {
+      override protected def minOrderingFromMetadata: Boolean = false
+      override protected def replayPartitionWindows: Vector[Int] = Vector(2)
+    }
+    replay(withoutBounds, pid, 1, 5, Long.MaxValue) shouldBe (1L to 5L).toList
+    val withoutSize = new PartitionedJournalDao(database, journalConfig, serialization) {
+      override protected def replayPartitionSize: Long = 0L
+    }
+    replay(withoutSize, pid, 1, 5, Long.MaxValue) shouldBe (1L to 5L).toList
+  }
+
   it should "deliver the same events as without windows, whatever the orderings, gaps and deletions" in {
     val random = new Random(1473)
     final case class Events(pid: String, written: List[Long], deletedTo: Long)

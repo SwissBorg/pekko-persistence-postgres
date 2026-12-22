@@ -7,6 +7,7 @@ import org.apache.pekko.persistence.postgres.config.ReadJournalConfig
 import org.apache.pekko.persistence.postgres.db.{
   DatabaseExtension,
   PostgresDatabase,
+  ProxiedRowsDataSource,
   RecordingDataSource,
   TestDataSources
 }
@@ -16,6 +17,7 @@ import org.apache.pekko.persistence.postgres.tag.{CachedTagIdResolver, SimpleTag
 import org.apache.pekko.persistence.postgres.util.Schema.Partitioned
 import org.apache.pekko.stream.KillSwitches
 import org.apache.pekko.stream.scaladsl.{Keep, Sink}
+import org.apache.pekko.stream.testkit.scaladsl.TestSink
 
 import java.sql.{Connection, PreparedStatement}
 import java.util.UUID
@@ -259,12 +261,78 @@ class PartitionedReadWindowTest
     statementsOf(read(windowed, pid, 13, Long.MaxValue, 100) shouldBe Nil) shouldBe List(metadataSql)
     statementsOf(read(windowed, pid, 9, Long.MaxValue, 100) shouldBe (9L to 12L).toList) shouldBe
       List(metadataSql, windowSql)
-    // The later batches bound their windows with the row of the first one, up to its highest sequence number
+    // From before the first event: the same as from it
+    statementsOf(read(windowed, pid, 0, 12, 100) shouldBe (1L to 12L).toList) shouldBe
+      statementsOf(read(windowed, pid, 1, 12, 100) shouldBe (1L to 12L).toList)
+    statementsOf(read(windowed, pid, -5, Long.MaxValue, 100) shouldBe (1L to 12L).toList) shouldBe
+      statementsOf(read(windowed, pid, 1, Long.MaxValue, 100) shouldBe (1L to 12L).toList)
+    // The later batches bound their windows with the row of the first one, as long as they end within its highest
+    // sequence number; the last one, which could read past it, reads the row again
     statementsOf(readInBatches(windowed, pid, 8, Long.MaxValue, 2) shouldBe (8L to 12L).toList) shouldBe
+      List(metadataSql, windowSql, windowSql, metadataSql, windowSql)
+    statementsOf(readInBatches(windowed, pid, 8, 12, 2) shouldBe (8L to 12L).toList) shouldBe
       metadataSql :: List.fill(3)(windowSql)
     // Without journal metadata row: the query without bound, as before
     statementsOf(read(windowed, s"unknown-${UUID.randomUUID()}", 1, Long.MaxValue, 100) shouldBe Nil) shouldBe
       List(metadataSql, windowed.queries.messagesQuery)
+  }
+
+  it should "deliver the events written while it runs, in the batch that reaches the end of those it started with" in {
+    val pid = s"meanwhile-${UUID.randomUUID()}"
+    write(pid, (1L to 5L).toList)
+    // The first batch reads the journal metadata row; the events written before the last batch then follow
+    val events = windowed
+      .messagesWithBatch(pid, 1, Long.MaxValue, 2, None)
+      .map(_.get._1.sequenceNr)
+      .runWith(TestSink[Long]()(system))
+    events.requestNext(1L)
+    write(pid, (6L to 9L).toList)
+    events.request(20)
+    events.expectNextN(8) shouldBe (2L to 9L).toList
+    events.expectComplete()
+  }
+
+  it should "decode the events of a window up to the first gap only" in {
+    val pid = s"gap-${UUID.randomUUID()}"
+    write(pid, List(3L, 4L, 6L, 7L, 8L))
+    TestDataSources.withConnection { connection =>
+      val row = windowed.windowMetadata(connection, pid).get
+      def window(from: Long, max: Long) =
+        windowed.readWindow(connection, pid, from, 8, max, row, 2).map(_.sequenceNumber)
+      window(1, 10) shouldBe Nil
+      window(3, 10) shouldBe List(3L, 4L)
+      window(6, 10) shouldBe List(6L, 7L, 8L)
+      window(6, 2) shouldBe List(6L, 7L)
+    }
+  }
+
+  it should "read without windows when the partition size is not positive" in {
+    val pid = s"unsized-${UUID.randomUUID()}"
+    write(pid, (1L to 5L).toList)
+    val unsized = readDao("tables.journal.partitions.size" -> Integer.valueOf(0))
+    read(unsized, pid, 1, 5, 100) shouldBe (1L to 5L).toList
+  }
+
+  it should "read the rows of its queries through the driver's own result set" in {
+    val pid = s"driver-${UUID.randomUUID()}"
+    write(pid, (1L to 5L).toList)
+    filler(300)
+    write(pid, (6L to 8L).toList)
+    val proxied = new ProxiedRowsDataSource(TestDataSources.simple())
+    val db = PostgresDatabase(
+      proxied,
+      ConfigFactory.parseString("db { reader-threads = 2, maxConnections = 4 }"),
+      allowShutdown = true,
+      () => ()
+    )
+    try {
+      val dao = readDaoOn(db)
+      read(dao, pid, 6, 8, 100) shouldBe (6L to 8L).toList // a window
+      read(dao, pid, 1, 8, 100) shouldBe (1L to 8L).toList // from the first event
+      dao.messages(s"unknown-$pid", 1, 8, 100).runWith(Sink.seq).futureValue shouldBe Nil // without a row
+      dao.journalSequence(0, 100).runWith(Sink.seq).futureValue should have size 100
+      proxied.columnsRead.asScala.toSet shouldBe empty
+    } finally db.close()
   }
 
   it should "read old events with the statement from the first event once the windows missed them" in {
