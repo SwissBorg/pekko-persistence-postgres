@@ -16,7 +16,7 @@ object Dependencies {
 
     object Misc {
       private val ScaffeineVersion = "5.3.0"
-      private val LogbackVersion = "1.6.8"
+      private val LogbackVersion = "1.6.10"
       private val ScalaTestVersion = "3.2.20"
 
       def scaffeine = "com.github.blemale" %% "scaffeine" % ScaffeineVersion
