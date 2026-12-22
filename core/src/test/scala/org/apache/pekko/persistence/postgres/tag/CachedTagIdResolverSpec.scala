@@ -182,6 +182,68 @@ class CachedTagIdResolverSpec
         val expected = listOfTagQueries.map(tagName => Map(tagName -> mapOfTags(tagName)))
         resolved should contain theSameElementsAs expected
       }
+
+      "resolve a missing tag with one findOrInsert call of the DAO, then from the cache" in {
+        // given
+        val fakeTagName = generateTagName()
+        val fakeTagId = Random.nextInt()
+        val calls = new AtomicLong(0L)
+        val dao = new FakeTagDao(
+          findF = _ => fail("Unwanted interaction with DAO (find)"),
+          insertF = _ => fail("Unwanted interaction with DAO (insert)")
+        ) {
+          override def findOrInsert(tagName: String): Future[Int] = {
+            tagName should equal(fakeTagName)
+            calls.incrementAndGet()
+            Future.successful(fakeTagId)
+          }
+        }
+        val resolver = new CachedTagIdResolver(dao, config)
+
+        // when
+        val first = resolver.getOrAssignIdsFor(Set(fakeTagName)).futureValue
+        val second = resolver.getOrAssignIdsFor(Set(fakeTagName)).futureValue
+
+        // then
+        first should contain theSameElementsAs Map(fakeTagName -> fakeTagId)
+        second should contain theSameElementsAs first
+        calls.get() should equal(1)
+        resolver.cachedIdsFor(Set(fakeTagName)) should equal(Some(List(fakeTagId)))
+      }
+
+      "retry a findOrInsert that failed" in {
+        // given
+        val fakeTagName = generateTagName()
+        val fakeTagId = Random.nextInt()
+        val attempts = new AtomicLong(0L)
+        val dao = new FakeTagDao(
+          findF = _ => fail("Unwanted interaction with DAO (find)"),
+          insertF = _ => fail("Unwanted interaction with DAO (insert)")
+        ) {
+          override def findOrInsert(tagName: String): Future[Int] =
+            if (attempts.incrementAndGet() == 1) Future.failed(FakeException) else Future.successful(fakeTagId)
+        }
+        val resolver = new CachedTagIdResolver(dao, config)
+
+        // when
+        val returnedTagIds = resolver.getOrAssignIdsFor(Set(fakeTagName)).futureValue
+
+        // then
+        returnedTagIds should contain theSameElementsAs Map(fakeTagName -> fakeTagId)
+        attempts.get() should equal(2)
+      }
+
+      "know no cached ids before a tag is resolved" in {
+        val dao = new FakeTagDao(
+          findF = _ => Future.successful(Some(1)),
+          insertF = _ => fail("Unwanted interaction with DAO (insert)")
+        )
+        val resolver = new CachedTagIdResolver(dao, config)
+        resolver.cachedIdsFor(Set("a")) should not be defined
+        resolver.getOrAssignIdsFor(Set("a")).futureValue
+        resolver.cachedIdsFor(Set("a")) should equal(Some(List(1)))
+        resolver.cachedIdsFor(Set("a", "b")) should not be defined
+      }
     }
 
     "looking up for a tag id" should {

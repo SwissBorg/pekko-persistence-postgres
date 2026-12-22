@@ -5,15 +5,19 @@
 
 package org.apache.pekko.persistence.postgres.query
 
+import com.typesafe.config.ConfigValue
 import org.apache.pekko.Done
 import org.apache.pekko.persistence.Persistence
 import org.apache.pekko.persistence.postgres.journal.PostgresAsyncWriteJournal
+import org.apache.pekko.persistence.postgres.query.dao.PartitionedReadJournalDaoTest
 import org.apache.pekko.persistence.postgres.util.Schema.{NestedPartitions, Partitioned, Plain, SchemaType}
 import org.apache.pekko.persistence.query.{EventEnvelope, Offset, Sequence}
 import org.apache.pekko.testkit.TestProbe
 
-abstract class CurrentEventsByPersistenceIdTest(val schemaType: SchemaType)
-    extends QueryTestSpec(s"${schemaType.resourceNamePrefix}-shared-db-application.conf") {
+abstract class CurrentEventsByPersistenceIdTest(
+    val schemaType: SchemaType,
+    configOverrides: Map[String, ConfigValue] = Map.empty
+) extends QueryTestSpec(s"${schemaType.resourceNamePrefix}-shared-db-application.conf", configOverrides) {
   import QueryTestSpec.EventEnvelopeProbeOps
 
   it should "not find any events for unknown pid" in withActorSystem { implicit system =>
@@ -215,5 +219,8 @@ abstract class CurrentEventsByPersistenceIdTest(val schemaType: SchemaType)
 class NestedPartitionsScalaCurrentEventsByPersistenceIdTest extends CurrentEventsByPersistenceIdTest(NestedPartitions)
 
 class PartitionedScalaCurrentEventsByPersistenceIdTest extends CurrentEventsByPersistenceIdTest(Partitioned)
+
+class PartitionedReadDaoWithJournalMetadataScalaCurrentEventsByPersistenceIdTest
+    extends CurrentEventsByPersistenceIdTest(Partitioned, PartitionedReadJournalDaoTest.configOverrides)
 
 class PlainScalaCurrentEventsByPersistenceIdTest extends CurrentEventsByPersistenceIdTest(Plain)

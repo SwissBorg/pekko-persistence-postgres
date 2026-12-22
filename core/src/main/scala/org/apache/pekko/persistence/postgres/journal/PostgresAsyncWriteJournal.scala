@@ -12,17 +12,18 @@ import org.apache.pekko.pattern.pipe
 import org.apache.pekko.persistence.{AtomicWrite, PersistentRepr}
 import org.apache.pekko.persistence.journal.AsyncWriteJournal
 import org.apache.pekko.persistence.postgres.config.JournalConfig
-import org.apache.pekko.persistence.postgres.db.{SlickDatabase, SlickExtension}
+import org.apache.pekko.persistence.postgres.db.{DatabaseExtension, PostgresDatabase}
 import org.apache.pekko.persistence.postgres.journal.PostgresAsyncWriteJournal.{InPlaceUpdateEvent, WriteFinished}
-import org.apache.pekko.persistence.postgres.journal.dao.{JournalDao, JournalDaoWithUpdates}
+import org.apache.pekko.persistence.postgres.journal.dao.{JournalDao, JournalDaoWithReplay, JournalDaoWithUpdates}
+import org.apache.pekko.persistence.postgres.util.ConfigOps.*
+import org.apache.pekko.persistence.postgres.util.PluginClasses
 import org.apache.pekko.serialization.{Serialization, SerializationExtension}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
-import slick.jdbc.JdbcBackend.*
 
 import java.util.{HashMap as JHMap, Map as JMap}
 import scala.collection.immutable.*
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success, Try}
+import scala.util.Try
 
 object PostgresAsyncWriteJournal {
   private case class WriteFinished(pid: String, f: Future[_])
@@ -43,22 +44,19 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
   implicit val mat: Materializer = SystemMaterializer(system).materializer
   val journalConfig = new JournalConfig(config)
 
-  val slickDb: SlickDatabase = SlickExtension(system).database(config)
-  def db: Database = slickDb.database
+  /** The journal's database: its pool, writer lanes and readers. */
+  val database: PostgresDatabase = DatabaseExtension(system).database(config)
 
   val journalDao: JournalDao = {
     val fqcn = journalConfig.pluginConfig.dao
     val args = Seq(
-      (classOf[Database], db),
+      (classOf[PostgresDatabase], database),
       (classOf[JournalConfig], journalConfig),
       (classOf[Serialization], SerializationExtension(system)),
       (classOf[ExecutionContext], ec),
       (classOf[Materializer], mat)
     )
-    system.asInstanceOf[ExtendedActorSystem].dynamicAccess.createInstanceFor[JournalDao](fqcn, args) match {
-      case Success(dao)   => dao
-      case Failure(cause) => throw cause
-    }
+    PluginClasses.create[JournalDao](system.asInstanceOf[ExtendedActorSystem], fqcn, args, "postgres-journal.dao")
   }
   // only accessed if we need to perform Updates -- which is very rarely
   def journalDaoWithUpdates: JournalDaoWithUpdates =
@@ -89,7 +87,9 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
     val future = journalDao.asyncWriteMessages(timedMessages)
     val persistenceId = timedMessages.head.persistenceId
     writeInProgress.put(persistenceId, future)
-    future.onComplete(_ => self ! WriteFinished(persistenceId, future))
+    val journal = self
+    // Sending a message is cheap: done on the thread completing the write rather than through the dispatcher
+    future.onComplete(_ => journal ! WriteFinished(persistenceId, future))(ExecutionContext.parasitic)
     future
   }
 
@@ -103,7 +103,8 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
       case f    =>
         // we must fetch the highest sequence number after the previous write has completed
         // If the previous write failed then we can ignore this
-        f.recover { case _ => () }.flatMap(_ => fetchHighestSeqNr())
+        // (queueing the read is cheap: done on the thread completing the write)
+        f.transformWith(_ => fetchHighestSeqNr())(ExecutionContext.parasitic)
     }
   }
 
@@ -114,19 +115,26 @@ class PostgresAsyncWriteJournal(config: Config) extends AsyncWriteJournal {
   override def asyncReplayMessages(persistenceId: String, fromSequenceNr: Long, toSequenceNr: Long, max: Long)(
       recoveryCallback: PersistentRepr => Unit
   ): Future[Unit] =
-    journalDao
-      .messagesWithBatch(persistenceId, fromSequenceNr, toSequenceNr, journalConfig.daoConfig.replayBatchSize, None)
-      .take(max)
-      .mapAsync(1)(reprAndOrdNr => Future.fromTry(reprAndOrdNr))
-      .runForeach { case (repr, _) =>
-        recoveryCallback(repr)
-      }
-      .map(_ => ())
+    journalDao match {
+      case dao: JournalDaoWithReplay =>
+        // The DAO calls back as it reads the events, on its reader threads: no stream to materialize
+        dao.replayMessages(persistenceId, fromSequenceNr, toSequenceNr, max)(recoveryCallback)
+      case _ =>
+        journalDao
+          .messagesWithBatch(persistenceId, fromSequenceNr, toSequenceNr, journalConfig.daoConfig.replayBatchSize, None)
+          .take(max)
+          .mapAsync(1)(reprAndOrdNr => Future.fromTry(reprAndOrdNr))
+          .runForeach { case (repr, _) =>
+            recoveryCallback(repr)
+          }
+          .map(_ => ())
+    }
 
   override def postStop(): Unit = {
-    if (slickDb.allowShutdown) {
-      // Since a (new) db is created when this actor (re)starts, we must close it when the actor stops
-      db.close()
+    if (database.allowShutdown) {
+      // Since a (new) database is created when this actor (re)starts, we must close it when the actor stops. That
+      // stops its lanes and readers.
+      database.close()
     }
     super.postStop()
   }

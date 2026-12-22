@@ -1,12 +1,12 @@
 ---
 layout: page
-title: Conections, threads and deadlocks
+title: Connections and threads
 permalink: /deadlocks
 nav_order: 15
 has_toc: true
 ---
 
-# Connections, threads and deadlocks
+# Connections and threads
 {: .no_toc }
 
 ## Table of contents
@@ -17,89 +17,107 @@ has_toc: true
 
 ---
 
-## Slick Scheduling Algorithm
-For the [new scheduling algorithm in #1461](https://github.com/slick/slick/pull/1461) to work correctly without deadlocks
-it is critical that Slicks knows the connection pool size. It is set automatically [when you let Slick configure HikariCP](https://github.com/szeiger/slick/commit/353a6e41f389fbe776f1c38166bbe1a3f0a3f2e0)
-by calling `Database.forDatabase(...)` or `Database.forDataSource` where the default maxConnections is set to `1` connection if you don't override it yourself which
-for most cases if too low, in all other cases you have to do it on your own by using
+Each plugin runs its statements on a `PostgresDatabase`: the `javax.sql.DataSource` its
+[database provider](configuration#customized-loading-of-the-db-connection) supplies (by default a HikariCP pool built
+from the plugin's `db` block), plus threads the plugin owns on it. Several plugins configured with the same shared
+database share one instance: one pool, one set of threads.
 
-Introduction of priority levels:
+Every statement runs synchronously, with plain JDBC, on one of those threads: there is no effect runtime and no
+executor between the plugin and the driver, and a statement that needs no transaction runs in auto-commit mode, so it
+costs one round trip.
 
-- __HighPriority__: a DBIO which already has a connection associated (due to running in a transaction or with pinned session)
-- __MediumPriority__: the old highPrio = true case: a continuation of another DBIO action, it should always be able to be enqueued
-- __LowPriority__: any other DBIO, if the queue is full it will not be enqueued
+## Writer lanes
 
-The queue backing Slick's ThreadPoolExecutor now consists internally of two backing queues:
+The journal's writes run on writer lanes (`db.writer-lanes`; by default a quarter of the pool, between 2 and 4, or 1
+for a pool under 4 connections). A lane is one thread, which borrows a connection for each batch (see
+[Connections](#connections)).
 
-- A __HighPriority__ queue which contains only the HighPriority runnables
-- The old queue containing the other priority levels.
+- Writes are routed to a lane by the hash of their persistence id, so the writes of a persistent actor stay in order.
+- A lane takes the first write queued on it, drains whatever else is queued (up to `postgres-journal.batchSize` rows),
+  inserts all of it with one multi-row INSERT in auto-commit mode, then completes every write of the batch.
+- `postgres-journal.bufferSize` bounds the writes queued on one lane: beyond it, a write fails at once.
+- On an `SQLException`, every write of the batch fails (a journal write failure: the plugin never retries a write whose
+  outcome is unknown). The lane discards its connection, rather than give it back to the pool, when the failure may
+  have left it unusable: an `SQLException`
+  of SQL state class 08 (connection exception) or 57 (operator intervention: a server shutting down, a backend
+  terminated), one without SQL state, a fatal error, or a connection no longer in auto-commit mode. A statement that
+  failed on its own (a unique violation, or a statement timeout or cancel, 57014) goes back to the pool.
+- By default a lane waits for the outcome of its INSERT, as 0.9.x did: a dead socket (a dropped NAT entry, a host gone
+  without a reset) is detected by TCP keepalive or by the driver, the AWS JDBC wrapper's failure detection for
+  instance. `db.writer-network-timeout` makes the lane give up after that long instead (the driver's network timeout
+  on the lanes' connections), but an INSERT given up on can still commit on the server afterwards: its writes were
+  reported failed, and the persistent actor may already have recovered without them and fail its next write on a
+  duplicate sequence number. Set it only with that in mind, above the journal's `circuit-breaker.call-timeout`.
+- The lanes start with the journal: the first write does not wait for a thread to start.
+- The partitioned layouts create their partitions on the lane's own connection: the nested partitions layout a missing
+  partition before the INSERT, the layout partitioned by `ordering` the next partitions ahead of need, after
+  completing the write.
 
-HighPriority items are always taken first, until this queue is exhausted and only then Low- or MediumPriority items are considered.
+## Reader threads
 
-We also do connection counting in the HikariCPJdbcDataSource:
-When there are no more connections in the pool, we prevent low/medium priority items from being processed from the queue.
-Only HighPriority items are able to make progress, because they already have a connection.
+Everything else runs on reader threads (`db.reader-threads`; by default 8): replays and highest sequence numbers, snapshot loads, saves and
+deletes, tag lookups and inserts, journal deletes and in-place updates, and the read journal's queries.
 
-## Database thread pool
-Every Database contains an AsyncExecutor that manages the thread pool for asynchronous execution of Database I/O Actions.
-Its size is the main parameter to tune for the best performance of the Database object. It should be set to the value that
-you would use for the size of the connection pool in a traditional, blocking application.
+- Readers start on demand, and each borrows a connection for each read.
+- A replay reads pages of `postgres-journal.replayBatchSize` events, one statement each, after the highest sequence
+  number, which Pekko reads first. In the partitioned layout with journal metadata, a page whose events a window of
+  partitions missed runs one more statement per window (`replayPartitionWindows`), on the same reader and connection,
+  and a replay that does not find the journal metadata row its highest sequence number read looked up reads it first.
+  The highest sequence number of a persistence id without a journal metadata row takes two statements.
+  The read journal's batches of events by persistence id do the same (`partition-windows`).
+- A read is completed on its reader thread; when a read queues another one from a reader thread (the second step of a
+  recovery, say), it runs on that same reader, with no extra hand-off.
+- A reader replaces its connection on the same failures as a lane (class 08 or 57 but 57014, no SQL state, a fatal
+  error, a connection left out of auto-commit mode); after any other `SQLException` it keeps it.
+- At most `db.queueSize` reads (10000) wait for a reader; beyond that a read fails at once.
 
-When using Database.forConfig, the thread pool is configured directly in the external configuration file together with
-the connection parameters. If you use any other factory method to get a Database, you can either use a default configuration
-or specify a custom AsyncExecutor:
+## Connections
 
-```scala
-val db = Database.forURL("jdbc:h2:mem:test1;DB_CLOSE_DELAY=-1", driver="org.h2.Driver",
-  executor = AsyncExecutor("test1", numThreads=10, queueSize=1000))
-```
+Each lane batch and each read borrows a connection from the pool and gives it back right after, like any other user
+of the pool: the pool shrinks back to its minimum idle connections when the plugin is quiet, and a dead connection is
+found by the pool's check on borrow rather than by a failing statement. That check is a round trip, about a
+millisecond on a real network, which HikariCP runs on a connection that sat idle for more than 500 ms.
 
-## Configuration
-The object `org.apache.pekko.persistence.postgres.util.SlickDatabase` reads the HikariJdbcDataSource configuration from typesafe
-configuration from the object `slick.db`. It expects a `connectionPool` field that has been set to `HikariCP`
-The class `slick.jdbc.hikaricp.HikariCPJdbcDataSource` reads the configured Hikari Connection Pool configuration.
+What it costs, measured against a local database (median latency of a persist):
 
-```scala
-def forConfig(c: Config, driver: Driver, name: String, classLoader: ClassLoader): HikariCPJdbcDataSource = {
-    val hconf = new HikariConfig()
+| | back to back | 200 ms between persists | 700 ms between persists |
+|---|---|---|---|
+| borrow per batch | 0.245 ms | 1.25 ms | 1.84 ms |
+| borrow per batch, HikariCP's check skipped | 0.236 ms | 1.15 ms | 1.29 ms |
+| 0.9.x, single-statement INSERT | 0.266 ms | 1.66 ms | 2.39 ms |
 
-    // Connection settings
-    if (c.hasPath("dataSourceClass")) {
-      hconf.setDataSourceClassName(c.getString("dataSourceClass"))
-    } else {
-      Option(c.getStringOr("driverClassName", c.getStringOr("driver"))).map(hconf.setDriverClassName _)
-    }
-    hconf.setJdbcUrl(c.getStringOr("url", null))
-    c.getStringOpt("user").foreach(hconf.setUsername)
-    c.getStringOpt("password").foreach(hconf.setPassword)
-    c.getPropertiesOpt("properties").foreach(hconf.setDataSourceProperties)
+Recoveries take the same time either way. HikariCP skips the check for a connection used more recently than its
+`com.zaxxer.hikari.aliveBypassWindowMs` system property (500 ms by default, for every HikariCP pool of the JVM):
+raising it removes that round trip after longer idle periods, at the price of a dead connection found by a failing
+statement. HikariCP's `keepaliveTime` checks idle connections in the background, off the critical path, which narrows
+that window.
 
-    // Pool configuration
-    hconf.setConnectionTimeout(c.getMillisecondsOr("connectionTimeout", 1000))
-    hconf.setValidationTimeout(c.getMillisecondsOr("validationTimeout", 1000))
-    hconf.setIdleTimeout(c.getMillisecondsOr("idleTimeout", 600000))
-    hconf.setMaxLifetime(c.getMillisecondsOr("maxLifetime", 1800000))
-    hconf.setLeakDetectionThreshold(c.getMillisecondsOr("leakDetectionThreshold", 0))
-    hconf.setInitializationFailFast(c.getBooleanOr("initializationFailFast", false))
-    c.getStringOpt("connectionTestQuery").foreach(hconf.setConnectionTestQuery)
-    c.getStringOpt("connectionInitSql").foreach(hconf.setConnectionInitSql)
-    val numThreads = c.getIntOr("numThreads", 20)
-    hconf.setMaximumPoolSize(c.getIntOr("maxConnections", numThreads * 5))
-    hconf.setMinimumIdle(c.getIntOr("minConnections", numThreads))
-    hconf.setPoolName(c.getStringOr("poolName", name))
-    hconf.setRegisterMbeans(c.getBooleanOr("registerMbeans", false))
+The release candidates of 0.10.0 could also keep (pin) a connection per thread (`db.pin-connections`). That saved the
+same round trip as raising `aliveBypassWindowMs`, and no more, while it held the connections for good and hid the
+pool's load from its metrics: it was removed. Its settings are ignored, with a warning.
 
-    // Equivalent of ConnectionPreparer
-    hconf.setReadOnly(c.getBooleanOr("readOnly", false))
-    c.getStringOpt("isolation").map("TRANSACTION_" + _).foreach(hconf.setTransactionIsolation)
-    hconf.setCatalog(c.getStringOr("catalog", null))
+## Metrics
 
-    val ds = new HikariDataSource(hconf)
-    new HikariCPJdbcDataSource(ds, hconf)
-  }
-```
+`PostgresDatabase.stats` returns a snapshot of the lanes and readers, cheap enough to read on every scrape, and never
+starts them. A metrics registry reads it the way it reads its connection pool's figures (HikariCP's `PoolStats`):
 
-## Resources
-- [Transactionally deadlock still there on 3.2.0-M1?](https://github.com/slick/slick/issues/1614)
-- [Slick deadlock #1461](https://github.com/slick/slick/pull/1461)
-- [connection leak detected #1678](https://github.com/slick/slick/issues/1678)
+- per lane: the jobs waiting and in flight, and since the lanes started, the batches, failed batches, jobs and rows
+  written, the time spent writing, the time jobs waited in the queue, and the jobs refused because
+  `postgres-journal.bufferSize` jobs were already waiting;
+- for the readers: their limit, how many run and how many are idle, the reads waiting, and since the readers started,
+  the reads run and failed, the time spent running them, the time reads waited, and the reads refused because
+  `db.queueSize` reads were already waiting.
+
+The time spent working per second is a lane's utilisation (1 for a lane that is always busy), or the readers' summed
+over all of them; the time waited over the jobs or reads gives the mean wait. A lane close to 1, or waits growing with
+the queue, means writes or reads are queued faster than the database answers them.
+
+## Deadlocks
+
+No thread of the plugin waits for another one while it holds a connection: a lane only waits for the database, and a
+reader never blocks inside a read waiting for another read. The threads never borrow a second connection either: they
+wait in the pool for one another as the users of any pool do, never while holding a connection.
+
+Closing a database tells its lanes and readers to stop and waits for them, 10 seconds at most in all: each completes
+the batch or read it is running, what is queued fails, and a thread still waiting for a connection after 2 seconds (the
+database unreachable) is interrupted.

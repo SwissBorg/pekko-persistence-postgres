@@ -45,14 +45,15 @@ BEGIN
 
 --          > - because we would like that last event remain in journal
                     IF min_sequence_number > sequence_number_range.max THEN
-                        EXECUTE '
-                INSERT INTO ' || schema || '.' || archivisation_table || '(persistence_id, min_sequence_number, max_sequence_number, schemaname,
-                                                 tablename, parent_schemaname, parent_tablename, status)
-                VALUES (''' || sequence_number_range.persistence_id || ''',' || sequence_number_range.min || ', ' ||
-                                sequence_number_range.max || ', ''' || inner_row.child_schema || ''',''' ||
-                                inner_row.child || ''',''' || row.child_schema || ''',''' || row.child || ''', ''NEW'')
-                ON CONFLICT DO NOTHING;
-                    ';
+                        -- The values are parameters: a persistence id can hold any text, quotes included
+                        EXECUTE 'INSERT INTO ' || schema || '.' || archivisation_table ||
+                                '(persistence_id, min_sequence_number, max_sequence_number, schemaname,
+                                  tablename, parent_schemaname, parent_tablename, status)
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, ''NEW'')
+                                ON CONFLICT DO NOTHING'
+                            USING sequence_number_range.persistence_id, sequence_number_range.min,
+                                sequence_number_range.max, inner_row.child_schema, inner_row.child,
+                                row.child_schema, row.child;
                     END IF;
                 END LOOP;
         END LOOP;

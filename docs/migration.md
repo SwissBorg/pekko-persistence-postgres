@@ -7,6 +7,13 @@ nav_order: 60
 
 # Migrations
 
+## Migration from pekko-persistence-postgres 0.9.x to 0.10
+
+Version 0.10 replaces Slick with plain JDBC. Row formats do not change: existing journals replay unchanged and
+no schema migration is needed, and configurations written for 0.9.x keep working (the connection settings move from
+`slick.db` to `db`, with a fallback to `slick.db`). Scala 2.13 is dropped, and custom database providers and DAOs need
+to be ported. [MIGRATION.md]({{ site.repo }}/MIGRATION.md) lists every breaking change.
+
 ## Migration from pekko-persistence-jdbc 1.0.0
 
 > :warning: The `akka-persistence-postgres-migration` package was only compatible with `akka-persistence-jdbc` version

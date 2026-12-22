@@ -1,21 +1,28 @@
 package org.apache.pekko.persistence.postgres.snapshot.dao
 
 import io.circe.Json
+import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.SnapshotMetadata
-import org.apache.pekko.persistence.postgres.SharedActorSystemTestSpec
-import org.apache.pekko.persistence.postgres.snapshot.dao.SnapshotTables.SnapshotRow
-import org.apache.pekko.serialization.Serializers
-import org.scalatest.TryValues
+import org.apache.pekko.persistence.postgres.SimpleSpec
+import org.apache.pekko.serialization.{Serialization, SerializationExtension, Serializers}
 
 import java.time.{LocalDateTime, ZoneOffset}
 
-class ByteArraySnapshotSerializerTest extends SharedActorSystemTestSpec with TryValues {
+class ByteArraySnapshotSerializerTest extends SimpleSpec {
 
-  val serializer = new ByteArraySnapshotSerializer(serialization)
+  private lazy val system: ActorSystem = ActorSystem("snapshot-serializer-test")
+  lazy val serialization: Serialization = SerializationExtension(system)
+
+  override protected def afterAll(): Unit = {
+    system.terminate().futureValue
+    super.afterAll()
+  }
+
+  lazy val serializer = new ByteArraySnapshotSerializer(serialization)
   val fakeSnapshot = "fake snapshot"
-  val payloadSer = serialization.serializerFor(fakeSnapshot.getClass)
-  val serId = payloadSer.identifier
-  val serManifest = Serializers.manifestFor(payloadSer, fakeSnapshot)
+  lazy val payloadSer = serialization.serializerFor(fakeSnapshot.getClass)
+  lazy val serId = payloadSer.identifier
+  lazy val serManifest = Serializers.manifestFor(payloadSer, fakeSnapshot)
 
   it should "serialize snapshot and its metadata" in {
     val timestamp = LocalDateTime.now().toEpochSecond(ZoneOffset.UTC)
@@ -34,7 +41,7 @@ class ByteArraySnapshotSerializerTest extends SharedActorSystemTestSpec with Try
 
   {
 
-    val serializedPayload = {
+    lazy val serializedPayload = {
       val timestamp = LocalDateTime.now().toEpochSecond(ZoneOffset.UTC)
       val row = serializer.serialize(SnapshotMetadata("per-1", 42, timestamp), fakeSnapshot).get
       row.snapshot

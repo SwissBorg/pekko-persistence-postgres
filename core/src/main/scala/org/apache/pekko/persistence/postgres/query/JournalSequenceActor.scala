@@ -11,9 +11,8 @@ import org.apache.pekko.pattern.pipe
 import org.apache.pekko.persistence.postgres.config.JournalSequenceRetrievalConfig
 import org.apache.pekko.persistence.postgres.query.dao.ReadJournalDao
 import org.apache.pekko.stream.Materializer
-import org.apache.pekko.stream.scaladsl.Sink
 
-import scala.collection.immutable.NumericRange
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.FiniteDuration
 
 object JournalSequenceActor {
@@ -35,15 +34,37 @@ object JournalSequenceActor {
 
   private type OrderingId = Long
 
-  /** Efficient representation of missing elements using NumericRanges. It can be seen as a collection of OrderingIds
+  /** Missing ordering ids from `from` (included) to `until` (excluded). Only the bounds: a NumericRange counts its ids
+    * as an Int, and fails on a gap of more than Int.MaxValue ids (left by a sequence moved forward, say).
     */
-  private case class MissingElements(elements: Seq[NumericRange[OrderingId]]) {
-    def addRange(from: OrderingId, until: OrderingId): MissingElements = {
-      val newRange = from.until(until)
-      MissingElements(elements :+ newRange)
+  final private case class MissingRange(from: OrderingId, until: OrderingId)
+
+  /** Efficient representation of missing elements using ranges. It can be seen as a collection of OrderingIds
+    */
+  private case class MissingElements(elements: Seq[MissingRange]) {
+    def addRange(from: OrderingId, until: OrderingId): MissingElements =
+      MissingElements(elements :+ MissingRange(from, until))
+
+    /** Whether every id from `from` (included) to `until` (excluded) is missing; true when there is none. It walks the
+      * ranges, not the ids: checking a gap of millions of ids one by one kept the actor busy for minutes.
+      */
+    def containsAll(from: OrderingId, until: OrderingId): Boolean = {
+      var next = from
+      var advanced = true
+      while (next < until && advanced) {
+        advanced = false
+        val ranges = elements.iterator
+        while (!advanced && ranges.hasNext) {
+          val range = ranges.next()
+          if (range.from <= next && next < range.until) {
+            next = range.until
+            advanced = true
+          }
+        }
+      }
+      next >= until
     }
-    def contains(id: OrderingId): Boolean = elements.exists(_.containsTyped(id))
-    def isEmpty: Boolean = elements.forall(_.isEmpty)
+    def isEmpty: Boolean = elements.forall(range => range.from >= range.until)
   }
   private object MissingElements {
     def empty: MissingElements = MissingElements(Vector.empty)
@@ -105,11 +126,11 @@ class JournalSequenceActor(readJournalDao: ReadJournalDao, config: JournalSequen
       sender() ! MaxOrderingId(currentMaxOrdering)
 
     case QueryOrderingIds =>
-      readJournalDao
-        .journalSequence(currentMaxOrdering, batchSize)
-        .runWith(Sink.seq)
-        .map(result => NewOrderingIds(currentMaxOrdering, result))
-        .pipeTo(self)
+      // The query's future completes on a reader thread: map and pipe it there rather than through the dispatcher
+      val query = readJournalDao
+        .journalSequenceBatch(currentMaxOrdering, batchSize)
+        .map(result => NewOrderingIds(currentMaxOrdering, result))(ExecutionContext.parasitic)
+      pipe(query)(ExecutionContext.parasitic).pipeTo(self)
 
     case NewOrderingIds(originalOffset, _) if originalOffset < currentMaxOrdering =>
       // search was done using an offset that became obsolete in the meantime
@@ -149,7 +170,7 @@ class JournalSequenceActor(readJournalDao: ReadJournalDao, config: JournalSequen
       ) { case ((currentMax, previousElement, missing), currentElement) =>
         // we must decide if we move the cursor forward
         val newMax =
-          if ((currentMax + 1).until(currentElement).forall(givenUp.contains)) {
+          if (givenUp.containsAll(currentMax + 1, currentElement)) {
             // we move the cursor forward when:
             // 1) they have been detected as missing on previous iteration, it's time now to give up
             // 2) current + 1 == currentElement (meaning no gap). Note that `forall` on an empty range always returns true
