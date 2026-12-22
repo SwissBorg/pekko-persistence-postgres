@@ -342,8 +342,8 @@ trait BaseByteArrayJournalDao
     private def windowStart(row: JournalStatements.JournalMetadata, partitions: Int): Long =
       math.max(row.minOrdering, (row.maxOrdering / replayPartitionSize - (partitions - 1)) * replayPartitionSize)
 
-    private def deliver(sequenceNr: Long, message: Array[Byte], metadata: String): Unit = {
-      deserializeReplayed(persistenceId, sequenceNr, message, metadata) match {
+    private def deliver(sequenceNr: Long, message: Array[Byte], eventMetadata: String): Unit = {
+      deserializeReplayed(persistenceId, sequenceNr, message, eventMetadata) match {
         case Success(repr) => callback(repr)
         case Failure(e)    => throw e
       }
