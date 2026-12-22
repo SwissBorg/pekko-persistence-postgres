@@ -117,10 +117,12 @@ final class JournalStatements(
     * `ordering` bounded from below by a parameter: a replay's bound from the journal metadata row it read, the
     * persistence id's `min_ordering`. Unlike the subquery of [[messagesMinOrderingBoundedSql]], a parameter is known
     * when Postgres plans a custom plan, so that the plan leaves out the partitions below it and the statement opens and
-    * locks only the others (see [[BaseByteArrayJournalDao]]).
+    * locks only the others (see [[BaseByteArrayJournalDao]]). It also selects `ordering`, which tells a replay whether
+    * its next events are in a window.
     */
   val replayedMessagesFromOrderingSql: Sql =
-    sql"select $replayedColumns from $journal where $persistenceId = ? and $deleted = false " ++
+    sql"select $replayedColumns, ${quote(columns.ordering)} from $journal " ++
+      sql"where $persistenceId = ? and $deleted = false " ++
       sql"and $sequenceNumber >= ? and $sequenceNumber <= ? and ${quote(columns.ordering)} >= ? " ++
       sql"order by $sequenceNumber limit ?"
 
@@ -252,6 +254,9 @@ final class JournalStatements(
 
   /** As [[foreachReplayed]], with `ordering` bounded from below by `lowestOrdering`
     * ([[replayedMessagesFromOrderingSql]]).
+    *
+    * @return
+    *   the number of rows read and the `ordering` of the last one
     */
   def foreachReplayedFromOrdering(
       connection: Connection,
@@ -260,7 +265,7 @@ final class JournalStatements(
       toSequenceNr: Long,
       limit: Long,
       lowestOrdering: Long
-  )(f: (Long, Array[Byte], String) => Unit): Int = {
+  )(f: (Long, Array[Byte], String) => Unit): ReplayedRows = {
     val ps = prepareCustomPlanned(connection, replayedMessagesFromOrderingSql)
     try {
       ps.setString(1, persistenceId)
@@ -268,7 +273,13 @@ final class JournalStatements(
       ps.setLong(3, toSequenceNr)
       ps.setLong(4, lowestOrdering)
       ps.setLong(5, limit)
-      readRows(ps.executeQuery())(replayedRow(f))
+      val readReplayed = replayedRow(f)
+      var lastOrdering = Long.MinValue
+      val count = readRows(ps.executeQuery()) { rs =>
+        readReplayed(rs)
+        lastOrdering = rs.getLong(4)
+      }
+      ReplayedRows(count, lastOrdering)
     } finally ps.close()
   }
 
@@ -394,6 +405,9 @@ private[postgres] object JournalStatements {
 
   /** A persistence id's row in the journal metadata table. */
   final case class JournalMetadata(maxSequenceNr: Long, minOrdering: Long, maxOrdering: Long)
+
+  /** The number of rows a replay statement read, and the `ordering` of the last one (`Long.MinValue` without rows). */
+  final case class ReplayedRows(count: Int, lastOrdering: Long)
 
   /** Prepares a statement that the driver sends unnamed, so that Postgres plans it on every execution with the values
     * of its parameters (a custom plan). Once the driver prepares a statement on the server (after its

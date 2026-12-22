@@ -242,10 +242,16 @@ trait BaseByteArrayJournalDao
     * (two live actors that shared the persistence id, or events copied into the journal in another order). So a batch
     * only delivers the events that follow the last one delivered without a gap: those are the events the statement
     * without window reads first, in the same order. At a gap, or when the events stop short of the batch's last
-    * sequence number, the batch leaves the other events of the window (Postgres has sent them) and reads on from there
-    * with the next wider window, then with the statement without window, which also delivers across the gaps of the
-    * persistence id itself (rejected writes, deleted events). The window only widens for the rest of the replay. Either
-    * way the replay delivers what the statement without window does.
+    * sequence number, the batch leaves the other events of the window (Postgres has sent them) and reads on from there:
+    * with the next wider window if this one delivered no event, otherwise, as in the end, with the statement without
+    * window, which also delivers across the gaps of the persistence id itself (rejected writes, deleted events). A
+    * window that delivered an event usually holds all the later ones, so that a wider one would miss the same; the
+    * statement without window cannot be spared, as only it tells such a gap from an event below the windows.
+    *
+    * The next batch reads the window that delivered the last event, or, after the statement without window, the
+    * narrowest one that holds the last event's `ordering`: none while the events are below the windows, so that a
+    * replay of old events does not pay the windows' statements on every batch, nor once they are beyond the row's
+    * `max_ordering`. Whichever it reads, the replay delivers what the statement without window does.
     *
     * The bounds of the windows, and that of the statement without window (the persistence id's `min_ordering`), come
     * from the persistence id's journal metadata row as parameters, so that Postgres leaves the partitions outside them
@@ -306,7 +312,7 @@ trait BaseByteArrayJournalDao
       }
       while (window < replayWindows.length && from <= end) {
         val row = metadata.get
-        count += statements.foreachReplayedInWindow(
+        val delivered = statements.foreachReplayedInWindow(
           connection,
           persistenceId,
           from,
@@ -322,16 +328,19 @@ trait BaseByteArrayJournalDao
             true
           }
         }
-        if (from <= end) window += 1
+        count += delivered
+        if (from <= end) window = if (delivered > 0) replayWindows.length else window + 1
       }
       if (from <= end && !minOrderingFromMetadata)
         count += statements.foreachReplayed(connection, persistenceId, from, toSequenceNr, limit - count)(deliver)
       else if (from <= end) {
         val lowest = metadata.fold(Long.MinValue)(_.minOrdering)
-        count +=
+        val read =
           statements.foreachReplayedFromOrdering(connection, persistenceId, from, toSequenceNr, limit - count, lowest)(
             deliver
           )
+        count += read.count
+        metadata.foreach(row => window = windowOf(row, read.lastOrdering))
       }
       remaining -= count
       count == limit && remaining > 0L && from <= toSequenceNr
@@ -341,6 +350,15 @@ trait BaseByteArrayJournalDao
     // partitions back, not below its first event
     private def windowStart(row: JournalStatements.JournalMetadata, partitions: Int): Long =
       math.max(row.minOrdering, (row.maxOrdering / replayPartitionSize - (partitions - 1)) * replayPartitionSize)
+
+    // The index of the narrowest window that holds an ordering with events of the persistence id after it;
+    // replayWindows.length: none
+    private def windowOf(row: JournalStatements.JournalMetadata, ordering: Long): Int = {
+      val narrowest =
+        if (ordering >= row.maxOrdering) -1
+        else replayWindows.indexWhere(partitions => ordering >= windowStart(row, partitions))
+      if (narrowest < 0) replayWindows.length else narrowest
+    }
 
     private def deliver(sequenceNr: Long, message: Array[Byte], eventMetadata: String): Unit = {
       deserializeReplayed(persistenceId, sequenceNr, message, eventMetadata) match {

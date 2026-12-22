@@ -347,6 +347,86 @@ class PartitionedReplayWindowTest
     replays(pid, 1, 10, Long.MaxValue, (1L to 10L).toList)
   }
 
+  // The statements that read the events of a replay, in batches of 3, which delivers `expected`: "window" for
+  // either window, "all" without window
+  private def reads(pid: String, from: Long, to: Long, expected: List[Long]): List[String] = {
+    var statements = List.empty[String]
+    withRecordedDao() { (recorded, recording) =>
+      val windowSql = recorded.statements.replayedMessagesInWindowSql.toString
+      val allSql = recorded.statements.replayedMessagesFromOrderingSql.toString
+      replay(recorded, pid, from, to, Long.MaxValue) shouldBe expected
+      statements = recording.preparedSql.toList.collect { case `windowSql` => "window"; case `allSql` => "all" }
+    }
+    statements
+  }
+
+  it should "read the windows again once a batch without window has reached them" in {
+    val pid = s"back-${UUID.randomUUID()}"
+    write(pid, List(1L, 2L))
+    filler(300)
+    // 8 consecutive orderings: in the last 2 partitions
+    write(pid, (3L to 10L).toList)
+    // 1 to 3: neither window has event 1. Event 3 is in the first one, so 4 to 6, 7 to 9 and 10 are read from it.
+    reads(pid, 1, 10, (1L to 10L).toList) shouldBe
+      List("window", "window", "all", "window", "window", "window")
+    replays(pid, 1, 10, Long.MaxValue, (1L to 10L).toList)
+  }
+
+  it should "read again the narrowest window that holds the last event of a batch without window" in {
+    val pid = s"back-wide-${UUID.randomUUID()}"
+    write(pid, List(1L, 2L))
+    filler(300)
+    write(pid, (3L to 5L).toList)
+    filler(60)
+    write(pid, (6L to 8L).toList)
+    // Event 3 is in the wider window only: 4 to 6 are read from it, then 7 and 8, as the window only widens
+    reads(pid, 1, 8, (1L to 8L).toList) shouldBe List("window", "window", "all", "window", "window")
+    replays(pid, 1, 8, Long.MaxValue, (1L to 8L).toList)
+  }
+
+  it should "not read a window again while the events are below it, or beyond it" in {
+    val old = s"below-${UUID.randomUUID()}"
+    write(old, (1L to 9L).toList)
+    filler(300)
+    write(old, List(10L))
+    // 1 to 9 are below both windows: only the first batch tries them
+    reads(old, 1, 9, (1L to 9L).toList) shouldBe List("window", "window", "all", "all", "all")
+
+    val written = s"beyond-${UUID.randomUUID()}"
+    write(written, (1L to 3L).toList)
+    withRecordedDao() { (recorded, recording) =>
+      val windowSql = recorded.statements.replayedMessagesInWindowSql.toString
+      val allSql = recorded.statements.replayedMessagesFromOrderingSql.toString
+      recorded.highestSequenceNr(written, 1).futureValue shouldBe 3L
+      write(written, (4L to 9L).toList)
+      recording.clear()
+      replay(recorded, written, 1, 9, Long.MaxValue) shouldBe (1L to 9L).toList
+      // 1 to 3 in the window; 4 to 9 were written after the row that bounds the windows was read
+      recording.preparedSql shouldBe List(windowSql, windowSql, windowSql, allSql, allSql)
+    }
+  }
+
+  it should "read on without window at a gap that follows events read from a window" in {
+    val pid = s"gap-inside-${UUID.randomUUID()}"
+    write(pid, List(1L, 2L, 4L, 5L, 6L))
+    // 1 and 2 from the window, 4 without window as 3 may be below it, then 5 and 6 from the window again
+    reads(pid, 1, 6, List(1L, 2L, 4L, 5L, 6L)) shouldBe List("window", "all", "window")
+    // A gap at the start may be events below the window: the wider one is read too
+    reads(pid, 3, 6, List(4L, 5L, 6L)) shouldBe List("window", "window", "all")
+    replays(pid, 1, 6, Long.MaxValue, List(1L, 2L, 4L, 5L, 6L))
+  }
+
+  it should "deliver an event below both windows that follows events read from a window" in {
+    val pid = s"late-inside-${UUID.randomUUID()}"
+    write(pid, List(7L))
+    filler(300)
+    write(pid, (1L to 6L).toList)
+    write(pid, (8L to 10L).toList)
+    // 5 and 6 from the window, 7 without window: it is below both, so the next batch reads without window too
+    reads(pid, 5, 10, (5L to 10L).toList) shouldBe List("window", "all", "all")
+    replays(pid, 5, 10, Long.MaxValue, (5L to 10L).toList)
+  }
+
   it should "bound a replay without windows by the min_ordering of the row the highest sequence number read" in {
     val pid = s"unwindowed-${UUID.randomUUID()}"
     filler(300)

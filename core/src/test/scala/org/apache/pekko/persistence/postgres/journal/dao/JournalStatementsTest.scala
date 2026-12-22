@@ -88,8 +88,8 @@ class JournalStatementsTest extends AnyFlatSpec with Matchers {
 
   it should "bound the ordering of the replayed events with parameters" in {
     statements().replayedMessagesFromOrderingSql shouldBe
-      """select "sequence_number", "message", "metadata" from "journal" where "persistence_id" = ? and "deleted" = """ +
-      """false and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? """ +
+      """select "sequence_number", "message", "metadata", "ordering" from "journal" where "persistence_id" = ? and """ +
+      """"deleted" = false and "sequence_number" >= ? and "sequence_number" <= ? and "ordering" >= ? """ +
       """order by "sequence_number" limit ?"""
   }
 

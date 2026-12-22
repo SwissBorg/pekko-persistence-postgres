@@ -227,7 +227,9 @@ What to check:
   window from the first missing one. A persistence id whose `ordering` does not grow with the sequence number (two live
   actors that shared it, or events copied into the journal in another order) or whose sequence numbers have gaps
   (rejected writes, deleted events) replays correctly. Each window that misses costs one statement, and the rows it
-  returned after the gap: Postgres sends them, up to `replayBatchSize`, and the replay leaves them.
+  returned after the gap: Postgres sends them, up to `replayBatchSize`, and the replay leaves them. After events read
+  from a window, a gap goes straight to the read without window. A replay of several batches reads the windows again
+  once its events have reached them.
 - The bounds of those replays are parameters: the persistence id's journal metadata row, which the highest sequence
   number read of the recovery looked up just before (or, when the replay does not find it, a lookup in its first
   batch), gives the windows and the `min_ordering` of the statement without window. Postgres then plans each
