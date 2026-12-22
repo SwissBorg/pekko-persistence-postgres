@@ -211,6 +211,8 @@ What to check:
   and Java APIs of a read journal together, and 0.9.x built a second read journal for the Java one, with a database
   of its own (a second pool with the same name) and a second journal sequence actor polling the journal. A provider
   that refuses two pools of one name, or counts the connections of each, now sees one.
+- Read journal: `currentEventsByTag` reads where the journal ends each time its `Source` runs. 0.9.x read it once, when
+  the `Source` was created, so one created ahead of time, or run again, could complete before the newest events.
 - Journal metadata (`use-journal-metadata`): the highest sequence number of the flat layouts takes one statement
   where 0.9.x ran two lookups. The partitioned layout reads it from the journal metadata row alone, and from the
   journal only for a persistence id without a row, as 0.9.x did: one statement that does both would lock every
